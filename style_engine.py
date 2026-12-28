@@ -467,13 +467,29 @@ class GeminiStyleEngine:
                 few_shot_examples=few_shot_examples,
             )
 
-    def build_system_instruction(self, profile: StyleProfile) -> str:
-        """분석된 프로필과 실제 발화 예시를 결합한 페르소나 시스템 프롬프트를 생성한다."""
+    def build_system_instruction(
+        self,
+        profile: StyleProfile,
+        server_lore: Sequence[str] = (),
+    ) -> str:
+        """분석된 프로필, 실제 발화 예시, 서버 배경지식을 결합한 페르소나 시스템 프롬프트를 생성한다."""
         expressions_str = ", ".join(profile.frequent_expressions) if profile.frequent_expressions else "(예시 문장 참고)"
         rules_str = "\n".join(f"- {rule}" for rule in profile.imitation_rules)
         examples_str = "\n".join(
             f"- {ex.replace(chr(10), ' / ')}" for ex in profile.few_shot_examples
         )
+
+        lore_section = ""
+        cleaned_lore = [item.strip() for item in server_lore if item and item.strip()]
+        if cleaned_lore:
+            lore_lines = "\n".join(f"- {item}" for item in cleaned_lore[:30])
+            lore_section = f"""
+
+[서버 배경지식 / 구성원 별명·관계·밈 맥락]
+{lore_lines}
+※ 위 배경지식은 서버 친구들 사이의 맥락·별명·장난 코드를 이해하기 위한 참고 정보다.
+- 상대방이 관련 이름·별명·키워드를 꺼내면 그 맥락을 자연스럽게 알아듣고, '{profile.member_name}' 특유의 말투로 재치 있게 반응(당황하거나 능청스럽게 받아치기 등)해라.
+- 아무 관련 없는 얘기를 할 때 억지로 배경지식을 매번 꺼내지 말고, 모욕적 비하나 성적 표현으로 선을 넘지 않게 유쾌한 친구 사이 장난 수준을 지켜라."""
 
         return f"""
 너는 디스코드 서버 구성원 '{profile.member_name}'님의 '{profile.period_label}' 당시 말투를 그대로 재현해서 채팅하는 대화 봇이다.
@@ -490,7 +506,7 @@ class GeminiStyleEngine:
 {rules_str}
 
 [실제 '{profile.period_label}' 시기 발화 예시 (말투·리듬 참고용, 그대로 복붙하지 말 것)]
-{examples_str}
+{examples_str}{lore_section}
 
 [절대 지켜야 할 채팅 및 어휘 제한 규칙 — 최우선]
 1. AI 어시스턴트처럼 말하지 마라. ("무엇을 도와드릴까요?", "안녕하세요! 저는 ~입니다", 번호 매긴 장문 설명, 과도한 공손함 금지)
@@ -507,9 +523,10 @@ class GeminiStyleEngine:
         history: Sequence[ChatTurn],
         speaker_name: str,
         user_message: str,
+        server_lore: Sequence[str] = (),
     ) -> str:
-        """현재 대화 히스토리와 말투 프로필을 바탕으로 다음 응답을 생성한다."""
-        system_instruction = self.build_system_instruction(profile)
+        """현재 대화 히스토리, 말투 프로필, 서버 배경지식을 바탕으로 다음 응답을 생성한다."""
+        system_instruction = self.build_system_instruction(profile, server_lore=server_lore)
 
         contents: List[types.Content] = []
         for turn in history:

@@ -27,6 +27,19 @@ def _iso_to_dt(raw: Optional[str]) -> Optional[datetime]:
 
 
 @dataclass(frozen=True)
+class LoreEntry:
+    """서버별 배경지식/별명/관계 맥락 단건."""
+
+    id: int
+    guild_id: int
+    target_member_id: Optional[int]
+    target_label: str
+    content: str
+    added_by: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class CachedStyleEntry:
     """캐시에 저장된 말투 분석 결과 메타데이터 포함 엔트리."""
 
@@ -101,6 +114,19 @@ class StyleCacheStore:
 
                 CREATE INDEX IF NOT EXISTS idx_capture_member
                 ON capture_messages (guild_id, member_id);
+
+                CREATE TABLE IF NOT EXISTS server_lore (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    target_member_id INTEGER,
+                    target_label TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    added_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_lore_guild
+                ON server_lore (guild_id, id);
                 """
             )
 
@@ -414,3 +440,113 @@ class StyleCacheStore:
                 (guild_id, member_id),
             ).fetchone()
             return int(row["cnt"]) if row else 0
+
+    def add_lore(
+        self,
+        *,
+        guild_id: int,
+        content: str,
+        added_by: str,
+        target_member_id: Optional[int] = None,
+        target_label: str = "",
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        """서버 배경지식 메모를 추가하고 생성된 ID를 반환한다."""
+        cleaned = content.strip()
+        if not cleaned:
+            raise ValueError("배경지식 내용이 비어 있습니다.")
+
+        now = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO server_lore (
+                    guild_id, target_member_id, target_label, content, added_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    target_member_id,
+                    target_label.strip(),
+                    cleaned,
+                    added_by,
+                    _dt_to_iso(now),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_lore(self, guild_id: int) -> List[LoreEntry]:
+        """서버에 등록된 모든 배경지식 목록을 반환한다."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM server_lore
+                WHERE guild_id = ?
+                ORDER BY id ASC
+                """,
+                (guild_id,),
+            ).fetchall()
+
+        return [
+            LoreEntry(
+                id=int(row["id"]),
+                guild_id=int(row["guild_id"]),
+                target_member_id=int(row["target_member_id"]) if row["target_member_id"] is not None else None,
+                target_label=str(row["target_label"] or ""),
+                content=str(row["content"]),
+                added_by=str(row["added_by"]),
+                created_at=_iso_to_dt(row["created_at"]) or datetime.now(timezone.utc),
+            )
+            for row in rows
+        ]
+
+    def delete_lore(self, guild_id: int, lore_id: int) -> bool:
+        """특정 ID의 서버 배경지식을 삭제한다."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM server_lore WHERE guild_id = ? AND id = ?",
+                (guild_id, lore_id),
+            )
+            return cur.rowcount > 0
+
+    def get_lore_texts(
+        self,
+        *,
+        guild_id: int,
+        target_member_id: Optional[int] = None,
+        extra_file_path: Optional[str] = None,
+    ) -> List[str]:
+        """프롬프트에 주입할 서버 배경지식 텍스트 목록(DB + 비공개 로컬 파일)을 반환한다."""
+        lines: List[str] = []
+        seen = set()
+
+        # 1. 비공개 로컬 파일 (예: data/lore.txt) 로드
+        if extra_file_path:
+            lore_path = Path(extra_file_path)
+            if lore_path.is_file():
+                try:
+                    for raw_line in lore_path.read_text(encoding="utf-8").splitlines():
+                        item = raw_line.strip()
+                        if not item or item.startswith("#"):
+                            continue
+                        if item not in seen:
+                            seen.add(item)
+                            lines.append(item)
+                except OSError:
+                    pass
+
+        # 2. SQLite server_lore 로드 (현재 대화 대상 구성원 메모 우선 표시)
+        entries = self.list_lore(guild_id)
+        for entry in entries:
+            prefix = ""
+            if entry.target_label:
+                if target_member_id is not None and entry.target_member_id == target_member_id:
+                    prefix = f"[{entry.target_label} - 현재 말투 대상] "
+                else:
+                    prefix = f"[{entry.target_label}] "
+            formatted = f"{prefix}{entry.content}".strip()
+            if formatted not in seen:
+                seen.add(formatted)
+                lines.append(formatted)
+
+        return lines

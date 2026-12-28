@@ -629,6 +629,120 @@ class StylePersonaBot(discord.Client):
             embed.set_footer(text="대화를 끝내려면 /중단 을 입력하세요.")
             await interaction.response.send_message(embed=embed, ephemeral=True)
 
+        lore_group = app_commands.Group(
+            name="배경지식",
+            description="서버 구성원 별명·관계·밈 등 봇이 기억할 배경지식을 관리합니다.",
+            guild_only=True,
+        )
+
+        @lore_group.command(
+            name="추가",
+            description="봇이 대화 맥락으로 기억할 서버 배경지식/별명/밈을 추가합니다.",
+        )
+        @app_commands.describe(
+            내용="봇이 알고 있어야 할 배경지식 (예: 닉네임과 실명, 밈 키워드 등)",
+            구성원="(선택) 특정 구성원과 관련된 메모라면 선택하세요.",
+        )
+        async def lore_add(
+            interaction: discord.Interaction,
+            내용: str,
+            구성원: Optional[discord.Member] = None,
+        ) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("서버 채널에서만 사용할 수 있어요.", ephemeral=True)
+                return
+
+            cleaned = 내용.strip()
+            if not cleaned:
+                await interaction.response.send_message("❌ 내용을 입력해 주세요.", ephemeral=True)
+                return
+
+            lore_id = self.cache.add_lore(
+                guild_id=interaction.guild.id,
+                content=cleaned,
+                added_by=interaction.user.display_name,
+                target_member_id=구성원.id if 구성원 else None,
+                target_label=구성원.display_name if 구성원 else "",
+            )
+            tag = f" ({구성원.display_name} 관련)" if 구성원 else ""
+            await interaction.response.send_message(
+                f"🧠 배경지식 **#{lore_id}**{tag}을(를) 저장했어요! 지금 대화에도 바로 반영됩니다.\n> {cleaned}",
+                ephemeral=True,
+            )
+
+        @lore_group.command(
+            name="목록",
+            description="이 서버에 등록된 배경지식 목록을 확인합니다.",
+        )
+        async def lore_list(interaction: discord.Interaction) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("서버 채널에서만 사용할 수 있어요.", ephemeral=True)
+                return
+
+            db_entries = self.cache.list_lore(interaction.guild.id)
+            file_lines = self.cache.get_lore_texts(
+                guild_id=interaction.guild.id,
+                extra_file_path=self.config.lore_file_path,
+            )
+
+            if not db_entries and not file_lines:
+                await interaction.response.send_message(
+                    "등록된 배경지식이 없어요. `/배경지식 추가`로 별명이나 밈을 등록해 보세요!",
+                    ephemeral=True,
+                )
+                return
+
+            lines: List[str] = []
+            if db_entries:
+                for entry in db_entries:
+                    tag = f"[{entry.target_label}] " if entry.target_label else ""
+                    lines.append(f"**#{entry.id}** {tag}{entry.content}")
+            # 비공개 파일(data/lore.txt) 전용 항목 표시
+            db_contents = {e.content for e in db_entries}
+            file_only = [
+                line for line in file_lines
+                if not any(line.endswith(c) for c in db_contents)
+            ]
+            if file_only:
+                if lines:
+                    lines.append("")
+                lines.append("**[서버 비공개 파일(data/lore.txt) 기본 지식]**")
+                for idx, item in enumerate(file_only, start=1):
+                    lines.append(f"• ({idx}) {item}")
+
+            embed = discord.Embed(
+                title="🧠 등록된 서버 배경지식",
+                description="\n".join(lines)[:4000],
+                color=discord.Color.purple(),
+            )
+            embed.set_footer(text="삭제는 /배경지식 삭제 번호:<숫자> 로 할 수 있어요.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+        @lore_group.command(
+            name="삭제",
+            description="등록한 배경지식을 번호로 삭제합니다.",
+        )
+        @app_commands.describe(번호="/배경지식 목록 에서 확인한 번호(#숫자)")
+        async def lore_delete(interaction: discord.Interaction, 번호: int) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("서버 채널에서만 사용할 수 있어요.", ephemeral=True)
+                return
+
+            deleted = self.cache.delete_lore(interaction.guild.id, 번호)
+            if not deleted:
+                await interaction.response.send_message(
+                    f"❌ **#{번호}** 배경지식을 찾지 못했어요. `/배경지식 목록`에서 번호를 확인해 주세요.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.send_message(
+                f"🗑️ 배경지식 **#{번호}**을(를) 삭제했어요.",
+                ephemeral=True,
+            )
+
+        self.tree.add_command(lore_group)
+
     async def on_message(self, message: discord.Message) -> None:
         # 봇 자신의 메시지, 다른 봇, 웹훅, DM 메시지는 무시
         if message.author.bot or message.webhook_id is not None or message.guild is None:
@@ -655,12 +769,18 @@ class StylePersonaBot(discord.Client):
                 return
 
             try:
+                lore_notes = self.cache.get_lore_texts(
+                    guild_id=message.guild.id,
+                    target_member_id=session.target_member_id,
+                    extra_file_path=self.config.lore_file_path,
+                )
                 async with message.channel.typing():
                     reply = await self.engine.generate_reply(
                         profile=session.profile,
                         history=session.get_history_snapshot(),
                         speaker_name=message.author.display_name,
                         user_message=cleaned_text,
+                        server_lore=lore_notes,
                     )
 
                 # 응답 생성 도중 /중단 되었으면 전송 생략

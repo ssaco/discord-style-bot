@@ -276,6 +276,39 @@ class TestCacheStoreAndCaptureMessages(unittest.TestCase):
         self.assertEqual(len(self.store.get_capture_messages(guild_id=1, member_id=10, period=p_all)), 2)
         self.assertEqual(len(self.store.get_capture_messages(guild_id=1, member_id=10, period=p_2025)), 0)
 
+    def test_server_lore_crud_and_private_file_merge(self) -> None:
+        lore_file = os.path.join(self.tmpdir.name, "lore.txt")
+        with open(lore_file, "w", encoding="utf-8") as f:
+            f.write("# 주석 줄은 무시\n별명 A는 B라는 밈이 있음\n\n")
+
+        lid = self.store.add_lore(
+            guild_id=1,
+            content="커피를 엄청 좋아함",
+            added_by="영희",
+            target_member_id=10,
+            target_label="민수",
+            now_utc=self.now_utc,
+        )
+        self.assertGreater(lid, 0)
+        self.assertEqual(len(self.store.list_lore(1)), 1)
+
+        texts = self.store.get_lore_texts(
+            guild_id=1,
+            target_member_id=10,
+            extra_file_path=lore_file,
+        )
+        self.assertEqual(len(texts), 2)
+        self.assertIn("별명 A는 B라는 밈이 있음", texts[0])
+        self.assertIn("[민수 - 현재 말투 대상] 커피를 엄청 좋아함", texts[1])
+
+        engine = GeminiStyleEngine(api_key="dummy-key-for-unit-test")
+        prompt = engine.build_system_instruction(_sample_profile(), server_lore=texts)
+        self.assertIn("[서버 배경지식 / 구성원 별명·관계·밈 맥락]", prompt)
+        self.assertIn("커피를 엄청 좋아함", prompt)
+
+        self.assertTrue(self.store.delete_lore(1, lid))
+        self.assertEqual(len(self.store.list_lore(1)), 0)
+
 
 class TestSessionAndStyleHelpers(unittest.TestCase):
     def test_profile_serialization_round_trip(self) -> None:

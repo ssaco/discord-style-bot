@@ -40,6 +40,7 @@ class BotConfig:
     max_scan_per_channel: int = 2000
     max_chat_history: int = 24
     cache_db_path: str = "data/bot_cache.db"
+    lore_file_path: str = "data/lore.txt"
     open_period_cache_ttl_hours: int = 24
 
 
@@ -73,5 +74,6 @@ def load_config() -> BotConfig:
         max_scan_per_channel=_parse_int("MAX_SCAN_PER_CHANNEL", 2000, minimum=100),
         max_chat_history=_parse_int("MAX_CHAT_HISTORY", 24, minimum=4),
         cache_db_path=os.getenv("CACHE_DB_PATH", "data/bot_cache.db").strip() or "data/bot_cache.db",
+        lore_file_path=os.getenv("LORE_FILE_PATH", "data/lore.txt").strip() or "data/lore.txt",
         open_period_cache_ttl_hours=_parse_int("OPEN_PERIOD_CACHE_TTL_HOURS", 24, minimum=1),
     )
