@@ -13,7 +13,13 @@ from cache_store import StyleCacheStore
 from collector import CollectedMessage, clean_message_content
 from period_parser import KST, PeriodParseError, parse_activity_period
 from session_manager import SessionManager
-from style_engine import GeminiStyleEngine, StyleProfile, _extract_json_block, _select_representative_examples
+from style_engine import (
+    GeminiStyleEngine,
+    StyleProfile,
+    _extract_json_block,
+    _select_representative_examples,
+    contains_disallowed_sensitive_terms,
+)
 
 
 def _sample_profile(member_name: str = "민수", period_label: str = "2024-03") -> StyleProfile:
@@ -377,6 +383,44 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
 
         self.assertEqual(reply, "재시도 성공ㅋㅋ")
         self.assertEqual(attempts["count"], 3)
+
+    def test_sensitive_external_slang_filter_and_safe_regeneration(self) -> None:
+        import asyncio
+
+        # 일상 채팅(동사 '보지/자지', 명사 '사정' 포함)은 통과, 외부 혐오/성적 표현은 감지
+        self.assertFalse(contains_disallowed_sensitive_terms("오늘 저녁 뭐 먹지ㅋㅋ 치킨 ㄱㄱ"))
+        self.assertFalse(contains_disallowed_sensitive_terms("주말에 영화 보지 뭐ㅋㅋ 일찍 자지 왜 안 자"))
+        self.assertFalse(contains_disallowed_sensitive_terms("개인 사정 있어서 오늘은 못 감"))
+        self.assertTrue(contains_disallowed_sensitive_terms("야 통구이 같은 소리 하지마"))
+        self.assertTrue(contains_disallowed_sensitive_terms("야동 보자ㅋㅋ"))
+
+        engine = GeminiStyleEngine(
+            api_key="dummy-key-for-unit-test",
+            model="gemini-3.5-flash-lite",
+            retry_delays=(0.0,),
+        )
+        calls = {"count": 0}
+
+        async def fake_generate_content(*, model, contents, config):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return SimpleNamespace(text="야 통구이 먹으러 가자ㅋㅋ")
+            return SimpleNamespace(text="오늘 저녁에 치킨 먹으러 가자ㅋㅋ")
+
+        engine._client = SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+        )
+        loop = asyncio.new_event_loop()
+        try:
+            reply = loop.run_until_complete(
+                engine.generate_reply(_sample_profile(), [], "영희", "저녁 뭐 먹지?")
+            )
+        finally:
+            loop.close()
+
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(reply, "오늘 저녁에 치킨 먹으러 가자ㅋㅋ")
+        self.assertFalse(contains_disallowed_sensitive_terms(reply))
 
 
 if __name__ == "__main__":

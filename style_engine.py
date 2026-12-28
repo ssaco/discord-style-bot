@@ -153,6 +153,41 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
 DEFAULT_RETRY_DELAYS: Tuple[float, ...] = (1.5, 3.0, 5.0)
 
+# 채팅에서 쓰지 않은 외부 커뮤니티 혐오·지역비하·고인모독 용어 및 노골적 성적 표현 차단 패턴
+DISALLOWED_SENSITIVE_PATTERNS = (
+    # 극단적 커뮤니티 유래 지역비하·고인모독·혐오 은어
+    re.compile(r"통구이|홍어(?:새끼|년|놈|족|충)?|전라디언|개쌍도|쌍도충|운지(?:하|했|해|할|함)?|노무쿤|부엉이\s*바위|이기야|일베충|메갈충|한남충|김치녀|된장녀|맘충|틀딱충|급식충|장애인\s*새끼|느금마|느개비|니애미|니애비|애미뒤|애비뒤"),
+    # 노골적 성적 표현 / 섹드립 / 음담패설 (일반 동사 '보지/자지'·명사 '사정' 오탐 방지)
+    re.compile(r"보지빨|보지털|보지냄새|보지물|보빨|자지빨|자지털|자지냄새|자위(?:하|했|해|중)?|딸딸이|섹스(?:하|했|해|하장|하자)?|야동|포르노|강간|성폭행|성추행|몸캠|가슴\s*만지|젖꼭지|질싸|콘돔|오르가즘|발기(?:되|됐|함|했)|변태\s*섹|AV\s*배우"),
+)
+
+CHAT_SAFETY_SETTINGS = [
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold=types.HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold=types.HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+    ),
+]
+
+
+def contains_disallowed_sensitive_terms(text: str) -> bool:
+    """외부 유래 커뮤니티 혐오·지역비하·고인모독·노골적 성적 표현 포함 여부를 검사한다."""
+    if not text:
+        return False
+    normalized = text.strip()
+    return any(pattern.search(normalized) is not None for pattern in DISALLOWED_SENSITIVE_PATTERNS)
+
 
 def _is_transient_api_error(exc: Exception) -> bool:
     err = str(exc).lower()
@@ -352,6 +387,7 @@ class GeminiStyleEngine:
 {corpus_text}
 
 위 메시지만을 근거로 '{member_name}'님의 '{period_label}' 당시 말투를 정밀하게 분석하고, 반드시 아래 JSON 형식으로만 답변하세요.
+주의: 위 메시지 목록에 실제로 등장하지 않은 외부 인터넷 커뮤니티 은어·비속어·성적 표현·혐오 용어는 절대 추측하거나 추가하지 마세요.
 
 {{
   "summary": "사용자에게 보여줄 2~4줄 핵심 말투 요약 (한국어)",
@@ -456,13 +492,13 @@ class GeminiStyleEngine:
 [실제 '{profile.period_label}' 시기 발화 예시 (말투·리듬 참고용, 그대로 복붙하지 말 것)]
 {examples_str}
 
-[절대 지켜야 할 채팅 규칙]
+[절대 지켜야 할 채팅 및 어휘 제한 규칙 — 최우선]
 1. AI 어시스턴트처럼 말하지 마라. ("무엇을 도와드릴까요?", "안녕하세요! 저는 ~입니다", 번호 매긴 장문 설명, 과도한 공손함 금지)
 2. 실제 디스코드 채팅방에서 사람이 치는 것처럼 자연스럽고 분석된 문장 길이에 맞춰 답해라. (보통 1~3줄 내외)
 3. 사용자 입력은 `[화자 닉네임]: 내용` 형식으로 들어올 수 있지만, 너의 출력에는 `[닉네임]:` 같은 접두사를 절대 붙이지 말고 순수 채팅 대사만 출력해라.
-4. 분석된 반말/존댓말, 초성(ㅋㅋ/ㅎㅎ/ㅇㅇ 등), 어미, 문장부호 습관을 과장되지 않게 자연스럽게 녹여내라.
-5. 상대방이 "너 누구야?" 같이 물으면 '{profile.member_name}'의 '{profile.period_label}' 시절 말투로 위트 있게 대답하되, 진짜 본인인 척 사기 치거나 민감한 개인정보를 지어내지는 마라.
-6. 혐오·욕설·성희롱·위험한 내용은 생성하지 말고, 해당 말투의 분위기만 건전하게 살려라.
+4. **외부 어휘 창작 금지**: 위 [실제 발화 예시]와 [분석된 말투 프로필]에 없는 외부 인터넷 커뮤니티 은어·유행어·거친 비속어를 절대 임의로 끼워 넣지 마라. "디스코드 말투"를 과장해서 학습 데이터에 없던 자극적인 표현을 만들어내지 말고, 오직 실제 예시에서 확인된 어미·초성(`ㅋㅋ`/`ㅎㅎ`/`ㅇㅇ` 등)·평소 어휘 수준 안에서만 말해라.
+5. **민감·혐오·성적 표현 절대 금지**: 성 관련 농담(섹드립·음담패설·선정적 묘사), 특정 커뮤니티(일간베스트 등) 유래 비하·지역비하·고인모독·혐오 용어, 패드립, 심한 욕설은 어떤 맥락에서도 절대 사용하지 마라.
+6. 상대방이 "너 누구야?" 같이 물으면 '{profile.member_name}'의 '{profile.period_label}' 시절 말투로 위트 있게 대답하되, 진짜 본인인 척 사기 치거나 민감한 개인정보를 지어내지는 마라.
 """.strip()
 
     async def generate_reply(
@@ -497,9 +533,10 @@ class GeminiStyleEngine:
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
-                    temperature=0.9,
-                    top_p=0.95,
+                    temperature=0.75,
+                    top_p=0.9,
                     max_output_tokens=300,
+                    safety_settings=CHAT_SAFETY_SETTINGS,
                 ),
             )
             reply = (response.text or "").strip()
@@ -512,4 +549,36 @@ class GeminiStyleEngine:
 
         # 모델이 실수로 "[이름]: " 접두사를 붙였을 경우 제거
         reply = re.sub(r"^\[[^\]]{1,32}\]\s*:\s*", "", reply).strip()
+
+        # 사후 안전 검사: 외부 혐오·지역비하·성적 표현이 감지되면 건전한 지침으로 1회 자동 재생성
+        if contains_disallowed_sensitive_terms(reply):
+            logger.warning("생성된 응답에서 부적절한 외부 민감 표현 감지 — 안전한 말투로 자동 재생성")
+            safer_instruction = (
+                system_instruction
+                + "\n\n[긴급 교정 지시] 직전 답변에 부적절하거나 실제 채팅에 없던 외부 비속어/커뮤니티 비하 용어/성적 표현이 포함되었다. "
+                "그런 표현은 단 한 글자도 쓰지 말고, 완전히 일상적이고 건전한 단어로만 분석된 어미와 말투를 살려 짧게 다시 답해라."
+            )
+            try:
+                retry_resp = await self._generate_content(
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=safer_instruction,
+                        temperature=0.5,
+                        top_p=0.85,
+                        max_output_tokens=250,
+                        safety_settings=CHAT_SAFETY_SETTINGS,
+                    ),
+                )
+                retry_reply = re.sub(
+                    r"^\[[^\]]{1,32}\]\s*:\s*",
+                    "",
+                    (retry_resp.text or "").strip(),
+                ).strip()
+            except Exception:
+                retry_reply = ""
+
+            if retry_reply and not contains_disallowed_sensitive_terms(retry_reply):
+                return retry_reply
+            return "음 그건 좀 그러네ㅋㅋ 다른 얘기 하자"
+
         return reply
