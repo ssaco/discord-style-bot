@@ -292,11 +292,38 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
 
     def test_system_instruction_contains_profile_and_examples(self) -> None:
         engine = GeminiStyleEngine(api_key="dummy-key-for-unit-test")
+        self.assertEqual(engine.model, "gemini-3.5-flash-lite")
         profile = _sample_profile("민수", "2024-03")
         prompt = engine.build_system_instruction(profile)
         self.assertIn("민수", prompt)
         self.assertIn("2024-03", prompt)
         self.assertIn("ㅇㅇ 지금 감ㅋㅋ", prompt)
+
+    def test_deprecated_model_auto_fallback(self) -> None:
+        import asyncio
+
+        engine = GeminiStyleEngine(api_key="dummy-key-for-unit-test", model="gemini-2.5-flash")
+        calls = []
+
+        async def fake_generate_content(*, model, contents, config):
+            calls.append(model)
+            if model == "gemini-2.5-flash":
+                raise RuntimeError("404 NOT_FOUND: This model models/gemini-2.5-flash is no longer available")
+            return SimpleNamespace(text="ㅇㅇ 알겠음ㅋㅋ")
+
+        engine._client = SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+        )
+        loop = asyncio.new_event_loop()
+        try:
+            reply = loop.run_until_complete(
+                engine.generate_reply(_sample_profile(), [], "영희", "밥 먹었어?")
+            )
+        finally:
+            loop.close()
+        self.assertEqual(reply, "ㅇㅇ 알겠음ㅋㅋ")
+        self.assertEqual(calls, ["gemini-2.5-flash", "gemini-3.5-flash-lite"])
+        self.assertEqual(engine.model, "gemini-3.5-flash-lite")
 
 
 if __name__ == "__main__":

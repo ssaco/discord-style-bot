@@ -6,7 +6,7 @@
 
 - **`/시작 구성원:<유저> 활동시기:<기간> [채널] [캡처이미지] [화자이름] [새로분석]`**
   - 이미 분석해 둔 캐시가 있으면 **대기 없이 즉시** 대화를 시작합니다 (`2024-03`과 `2024년 3월` 등 같은 기간 표현을 자동 정규화해 캐시 적중).
-  - 캐시가 없으면 해당 구성원의 디스코드 채널 메시지 + `/캡처학습`으로 저장된 캡처 발화를 합쳐 Google Gemini API(`gemini-2.5-flash`)로 말투를 분석하고 캐시에 저장합니다.
+  - 캐시가 없으면 해당 구성원의 디스코드 채널 메시지 + `/캡처학습`으로 저장된 캡처 발화를 합쳐 Google Gemini API(`gemini-3.5-flash-lite`)로 말투를 분석하고 캐시에 저장합니다.
   - 시작 후 해당 채널에 올라오는 모든 메시지에 해당 말투로 자동 응답합니다.
 - **`/캡처학습 구성원:<유저> 활동시기:<기간> 이미지1 [이미지2~5] [화자이름]`**
   - 디스코드, 카카오톡 등 채팅 캡처 이미지를 최대 5장까지 한 번에 첨부하면 Gemini Vision이 대상 구성원의 실제 발화만 추출해 영구 저장합니다.
@@ -55,7 +55,7 @@ Copy-Item .env.example .env
 ```env
 DISCORD_BOT_TOKEN=실제_디스코드_봇_토큰
 GEMINI_API_KEY=실제_제미나이_API_키
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 GUILD_ID=
 CACHE_DB_PATH=data/bot_cache.db
 OPEN_PERIOD_CACHE_TTL_HOURS=24

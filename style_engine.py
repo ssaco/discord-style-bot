@@ -148,16 +148,51 @@ def _extract_json_block(text: str) -> dict:
     return json.loads(cleaned)
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
+
+
 class GeminiStyleEngine:
     """Gemini 기반 말투 분석 및 채팅 생성기."""
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
         self._client = genai.Client(api_key=api_key)
         self._model = model
 
     @property
     def model(self) -> str:
         return self._model
+
+    async def _generate_content(self, *, contents, config: types.GenerateContentConfig):
+        """설정된 모델로 호출하고, 모델 종료(404 NOT_FOUND) 시 최신 권장 모델로 자동 전환한다."""
+        try:
+            return await self._client.aio.models.generate_content(
+                model=self._model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            err_str = str(exc)
+            is_model_not_found = (
+                "404" in err_str
+                or "NOT_FOUND" in err_str
+                or "no longer available" in err_str.lower()
+            )
+            if is_model_not_found:
+                for fallback in FALLBACK_GEMINI_MODELS:
+                    if fallback != self._model:
+                        logger.warning(
+                            "Gemini 모델 '%s'을(를) 사용할 수 없어 '%s'로 자동 전환합니다.",
+                            self._model,
+                            fallback,
+                        )
+                        self._model = fallback
+                        return await self._client.aio.models.generate_content(
+                            model=self._model,
+                            contents=contents,
+                            config=config,
+                        )
+            raise
 
     async def extract_messages_from_screenshot(
         self,
@@ -194,8 +229,7 @@ class GeminiStyleEngine:
 """.strip()
 
         try:
-            response = await self._client.aio.models.generate_content(
-                model=self._model,
+            response = await self._generate_content(
                 contents=[
                     types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
                     types.Part.from_text(text=prompt),
@@ -275,8 +309,7 @@ class GeminiStyleEngine:
 """.strip()
 
         try:
-            response = await self._client.aio.models.generate_content(
-                model=self._model,
+            response = await self._generate_content(
                 contents=analysis_prompt,
                 config=types.GenerateContentConfig(
                     temperature=0.3,
@@ -398,8 +431,7 @@ class GeminiStyleEngine:
         )
 
         try:
-            response = await self._client.aio.models.generate_content(
-                model=self._model,
+            response = await self._generate_content(
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,

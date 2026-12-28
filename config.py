@@ -34,7 +34,7 @@ def _parse_optional_int(name: str) -> Optional[int]:
 class BotConfig:
     discord_token: str
     gemini_api_key: str
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     guild_id: Optional[int] = None
     max_collected_messages: int = 180
     max_scan_per_channel: int = 2000
@@ -49,7 +49,7 @@ def load_config() -> BotConfig:
 
     discord_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
     gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
     missing = []
     if not discord_token or discord_token.startswith("여기에_"):
