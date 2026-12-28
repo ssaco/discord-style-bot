@@ -308,16 +308,16 @@ class StylePersonaBot(discord.Client):
         if discord_msg_count > 0:
             source_parts.append(f"디스코드 채팅 **{discord_msg_count}개** ({scanned_channels}개 채널)")
         if capture_msg_count > 0:
-            source_parts.append(f"캡처 이미지 **{capture_msg_count}개**")
+            source_parts.append(f"박제·갤러리/캡처 **{capture_msg_count}개**")
         source_desc = " + ".join(source_parts) if source_parts else f"총 **{total_samples}개**"
 
         cache_badge = (
-            f"⚡ 캐시에서 즉시 불러옴 (누적 요청 **{hit_count}회**)"
+            f"⚡ 통합 캐시에서 즉시 불러옴 (누적 요청 **{hit_count}회**)"
             if from_cache
-            else f"💾 새로 분석 완료 및 캐시 저장됨 (누적 요청 **{hit_count}회**)"
+            else f"💾 채팅+갤러리 통합 분석 및 캐시 저장 완료 (누적 요청 **{hit_count}회**)"
         )
         embed.add_field(
-            name="📊 분석 데이터",
+            name="📊 통합 학습 데이터",
             value=f"{source_desc}\n{cache_badge}",
             inline=False,
         )
@@ -400,6 +400,11 @@ class StylePersonaBot(discord.Client):
                         pass
 
                 # 1. 캐시 조회 (새 캡처 첨부가 없고 새로분석=False일 때)
+                should_scan_gallery = self.config.max_gallery_images_per_start > 0 and (
+                    채널 is None or is_gallery_channel_name(채널.name, self.config.gallery_channel_keywords)
+                )
+                gallery_already_scanned_this_run = False
+
                 if 캡처이미지 is None and not 새로분석:
                     cached = self.cache.get_cached_profile(
                         guild_id=interaction.guild.id,
@@ -409,31 +414,57 @@ class StylePersonaBot(discord.Client):
                         open_ttl_hours=self.config.open_period_cache_ttl_hours,
                     )
                     if cached is not None:
-                        replaced_prev = self.sessions.get(channel_id) is not None
-                        self.sessions.start(
-                            channel_id=channel_id,
+                        needs_remerge = False
+
+                        # 같은 기간에 새로 추가된 갤러리/캡처 데이터가 아직 캐시에 통합되지 않았는지 확인
+                        existing_captures = self.cache.get_capture_messages(
                             guild_id=interaction.guild.id,
-                            target_member_id=구성원.id,
-                            target_member_name=구성원.display_name,
-                            started_by_name=interaction.user.display_name,
-                            profile=cached.profile,
+                            member_id=구성원.id,
+                            period=period,
                         )
-                        embed = self._build_start_embed(
-                            member=구성원,
-                            period_label=cached.period_label,
-                            summary=cached.profile.summary,
-                            speech_level=cached.profile.speech_level,
-                            tone_and_vibe=cached.profile.tone_and_vibe,
-                            frequent_expressions=cached.profile.frequent_expressions,
-                            discord_msg_count=cached.discord_message_count,
-                            capture_msg_count=cached.capture_message_count,
-                            scanned_channels=cached.scanned_channels,
-                            from_cache=True,
-                            hit_count=cached.hit_count,
-                            replaced_prev=replaced_prev,
-                        )
-                        await interaction.edit_original_response(content=None, embed=embed)
-                        return
+                        if len(existing_captures) > cached.capture_message_count:
+                            needs_remerge = True
+                        elif should_scan_gallery:
+                            # 같은 기간의 박제·갤러리 채널에 아직 스캔하지 않은 새 이미지가 있으면 자동 통합
+                            _, _, _, new_gallery_saved, _, _ = await self._scan_gallery_channels_for_member(
+                                guild=interaction.guild,
+                                member=구성원,
+                                period=period,
+                                target_channel=채널,
+                                speaker_alias=화자이름,
+                                max_images=self.config.max_gallery_images_per_start,
+                                progress_callback=update_status,
+                            )
+                            gallery_already_scanned_this_run = True
+                            if new_gallery_saved > 0:
+                                needs_remerge = True
+
+                        if not needs_remerge:
+                            replaced_prev = self.sessions.get(channel_id) is not None
+                            self.sessions.start(
+                                channel_id=channel_id,
+                                guild_id=interaction.guild.id,
+                                target_member_id=구성원.id,
+                                target_member_name=구성원.display_name,
+                                started_by_name=interaction.user.display_name,
+                                profile=cached.profile,
+                            )
+                            embed = self._build_start_embed(
+                                member=구성원,
+                                period_label=cached.period_label,
+                                summary=cached.profile.summary,
+                                speech_level=cached.profile.speech_level,
+                                tone_and_vibe=cached.profile.tone_and_vibe,
+                                frequent_expressions=cached.profile.frequent_expressions,
+                                discord_msg_count=cached.discord_message_count,
+                                capture_msg_count=cached.capture_message_count,
+                                scanned_channels=cached.scanned_channels,
+                                from_cache=True,
+                                hit_count=cached.hit_count,
+                                replaced_prev=replaced_prev,
+                            )
+                            await interaction.edit_original_response(content=None, embed=embed)
+                            return
 
                 # 2. 선택적 첨부 캡처 이미지 학습
                 if 캡처이미지 is not None:
@@ -465,10 +496,7 @@ class StylePersonaBot(discord.Client):
                 )
 
                 # 3-2. 박제·상태메시지 갤러리 채널의 미스캔 캡처 이미지 자동 학습
-                should_scan_gallery = self.config.max_gallery_images_per_start > 0 and (
-                    채널 is None or is_gallery_channel_name(채널.name, self.config.gallery_channel_keywords)
-                )
-                if should_scan_gallery:
+                if should_scan_gallery and not gallery_already_scanned_this_run:
                     await self._scan_gallery_channels_for_member(
                         guild=interaction.guild,
                         member=구성원,
@@ -758,34 +786,104 @@ class StylePersonaBot(discord.Client):
                 )
                 channels_str = ", ".join(f"`#{name}`" for name in matched_channels[:8])
 
-                if scanned_now == 0:
-                    await interaction.edit_original_response(
-                        content=(
-                            f"✅ {channels_str} 채널의 `{period.label}` 캡처 이미지들은 **이미 모두 학습 완료**된 상태예요!\n"
-                            f"- 건너뛴 기존 스캔 이미지: **{skipped_scanned}장**\n"
-                            f"- 현재 **{구성원.display_name}**님의 누적 캡처 학습 발화: **{total_member_captures}개**"
-                        )
+                # 같은 시간 범위의 디스코드 채팅 내용 + 갤러리/캡처 발화를 하나로 통합 분석·캐싱
+                period_captures = self.cache.get_capture_messages(
+                    guild_id=interaction.guild.id,
+                    member_id=구성원.id,
+                    period=period,
+                )
+                existing_cache = self.cache.get_cached_profile(
+                    guild_id=interaction.guild.id,
+                    member_id=구성원.id,
+                    period=period,
+                    channel_scope_id=0,
+                    open_ttl_hours=self.config.open_period_cache_ttl_hours,
+                )
+                need_unified_analysis = (
+                    saved_count > 0
+                    or existing_cache is None
+                    or len(period_captures) > existing_cache.capture_message_count
+                )
+
+                unified_summary = ""
+                unified_discord_count = existing_cache.discord_message_count if existing_cache else 0
+                unified_capture_count = len(period_captures)
+                unified_cached = False
+
+                if need_unified_analysis:
+                    await update_status(
+                        f"🔗 같은 기간(`{period.label}`)의 디스코드 채팅 기록과 갤러리 캡처를 통합 분석하고 있어요..."
                     )
-                    return
+                    collection = await collect_member_messages(
+                        interaction.guild,
+                        구성원,
+                        period,
+                        current_channel_id=interaction.channel.id if interaction.channel else None,
+                        max_collected=self.config.max_collected_messages,
+                        max_scan_per_channel=self.config.max_scan_per_channel,
+                        progress_callback=update_status,
+                    )
+                    combined = sorted(
+                        list(collection.messages) + list(period_captures),
+                        key=lambda m: m.created_at,
+                    )
+                    if combined:
+                        await update_status(
+                            f"🧠 **{구성원.display_name}**님의 `{period.label}` 통합 데이터 "
+                            f"(채팅 {len(collection.messages)}개 + 갤러리/캡처 {len(period_captures)}개) 분석 중..."
+                        )
+                        profile = await self.engine.analyze_style(
+                            member_name=구성원.display_name,
+                            period_label=period.label,
+                            messages=combined,
+                        )
+                        self.cache.save_profile(
+                            guild_id=interaction.guild.id,
+                            member_id=구성원.id,
+                            member_name=구성원.display_name,
+                            period=period,
+                            profile=profile,
+                            channel_scope_id=0,
+                            scanned_channels=collection.scanned_channels,
+                            discord_message_count=len(collection.messages),
+                            capture_message_count=len(period_captures),
+                        )
+                        unified_summary = profile.summary
+                        unified_discord_count = len(collection.messages)
+                        unified_capture_count = len(period_captures)
+                        unified_cached = True
+                elif existing_cache is not None:
+                    unified_summary = existing_cache.profile.summary
+                    unified_cached = True
 
                 embed = discord.Embed(
-                    title=f"📸 {구성원.display_name} ({period.label}) 갤러리 자동 학습 완료!",
+                    title=f"📸+💬 {구성원.display_name} ({period.label}) 갤러리·채팅 통합 학습 완료!",
                     description=(
-                        f"대상 채널: {channels_str}\n"
+                        f"갤러리 대상 채널: {channels_str}\n"
                         f"- 새로 분석한 이미지: **{scanned_now}장** (이미 스캔 건너뜀: {skipped_scanned}장)\n"
-                        f"- 추출된 발화/상태메시지: **{extracted_count}개** (중복 제외 **{saved_count}개** 신규 저장)\n"
+                        f"- 이번에 추출된 발화/상메: **{extracted_count}개** (신규 저장 **{saved_count}개**)\n"
                         f"- 누적 캡처 학습 발화: **{total_member_captures}개**"
                     ),
                     color=discord.Color.teal(),
                 )
                 embed.set_thumbnail(url=구성원.display_avatar.url)
 
+                if unified_cached:
+                    embed.add_field(
+                        name="🔗 같은 기간 통합 분석 및 캐시 상태",
+                        value=(
+                            f"디스코드 채팅 **{unified_discord_count}개** + 박제·갤러리/캡처 **{unified_capture_count}개** 통합 저장 완료!\n"
+                            f"> {unified_summary[:300]}"
+                        ),
+                        inline=False,
+                    )
+
                 if previews:
                     preview_text = "\n".join(f"• {p[:120]}" for p in previews)
-                    embed.add_field(name="📝 추출된 발화·상메 미리보기", value=preview_text[:1024], inline=False)
+                    embed.add_field(name="📝 이번에 추출된 발화·상메 미리보기", value=preview_text[:1024], inline=False)
 
                 embed.set_footer(
-                    text="이미지가 더 남아 있다면 /갤러리학습 을 한 번 더 실행하면 이어서 스캔해요! 반영은 /시작 새로분석:True 로 바로 확인하세요."
+                    text=f"이제 /시작 구성원:@{구성원.display_name} 활동시기:{period.label} 을 입력하면 통합 캐시로 바로 대화가 시작돼요!"
                 )
                 await interaction.edit_original_response(content=None, embed=embed)
 

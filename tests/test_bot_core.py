@@ -393,6 +393,24 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
         selected = _select_representative_examples(msgs, max_examples=100)
         self.assertEqual(len(selected), 100)
 
+        # 채팅 1,000개 + 박제/갤러리 캡처 20개가 섞여도 캡처 발화가 묻히지 않고 보장되는지 확인
+        gallery_msgs = [
+            CollectedMessage(
+                content=f"박제 레전드 어록 {i}ㅋㅋ",
+                created_at=datetime(2021, 5, 1, tzinfo=KST) + timedelta(days=i),
+                channel_name="캡처(갤러리:박제(2021-05-01))",
+            )
+            for i in range(20)
+        ]
+        blended_sample = _sample_chronologically(msgs + gallery_msgs, 800)
+        blended_gallery_cnt = sum(1 for m in blended_sample if "갤러리" in m.channel_name)
+        self.assertEqual(len(blended_sample), 800)
+        self.assertEqual(blended_gallery_cnt, 20)
+
+        blended_examples = _select_representative_examples(msgs + gallery_msgs, max_examples=100)
+        self.assertEqual(len(blended_examples), 100)
+        self.assertEqual(sum(1 for t in blended_examples if t.startswith("박제 레전드 어록")), 20)
+
         cfg = BotConfig("dummy", "dummy")
         self.assertEqual(cfg.max_collected_messages, 1000)
         self.assertEqual(cfg.max_scan_per_channel, 10000)

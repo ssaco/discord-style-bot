@@ -86,59 +86,72 @@ class ChatTurn:
     text: str
 
 
+def _is_capture_message(msg: CollectedMessage) -> bool:
+    """메시지가 박제/갤러리/수동 캡처에서 추출된 발화인지 판별한다."""
+    name = msg.channel_name or ""
+    return name.startswith("캡처(") or "갤러리" in name
+
+
 def _sample_chronologically(
     messages: Sequence[CollectedMessage],
     max_count: int,
 ) -> List[CollectedMessage]:
-    """전체 기간의 메시지를 시간순으로 고르게 샘플링한다(초반~후반 편향 방지)."""
+    """채팅과 갤러리/캡처 발화를 같은 기간 안에서 균형 있게 시간순 샘플링한다."""
     ordered = sorted(messages, key=lambda m: m.created_at)
     if len(ordered) <= max_count:
         return ordered
 
-    step = (len(ordered) - 1) / max(1, max_count - 1)
-    picked: List[CollectedMessage] = []
-    seen = set()
-    for i in range(max_count):
-        idx = round(i * step)
-        if idx not in seen:
-            seen.add(idx)
-            picked.append(ordered[idx])
-    return picked
+    captures = [m for m in ordered if _is_capture_message(m)]
+    chats = [m for m in ordered if not _is_capture_message(m)]
+
+    def pick_evenly(items: List[CollectedMessage], quota: int) -> List[CollectedMessage]:
+        if quota <= 0 or not items:
+            return []
+        if len(items) <= quota:
+            return items
+        step = (len(items) - 1) / max(1, quota - 1)
+        picked: List[CollectedMessage] = []
+        seen = set()
+        for i in range(quota):
+            idx = round(i * step)
+            if idx not in seen:
+                seen.add(idx)
+                picked.append(items[idx])
+        return picked
+
+    # 갤러리/캡처 발화가 일반 대량 채팅에 묻히지 않도록 최대 25%(최대 200개) 전용 할당 보장
+    capture_quota = min(len(captures), max(1, min(200, max_count // 4))) if captures else 0
+    chat_quota = max_count - capture_quota
+
+    merged = pick_evenly(chats, chat_quota) + pick_evenly(captures, capture_quota)
+    return sorted(merged, key=lambda m: m.created_at)
 
 
 def _select_representative_examples(
     messages: Sequence[CollectedMessage],
     max_examples: int = 100,
 ) -> List[str]:
-    """말투 특징이 잘 드러나는 대표 메시지 샘플을 고르게 추출한다."""
+    """채팅과 박제/갤러리 캡처 발화가 고르게 섞인 대표 메시지 샘플을 추출한다."""
     if not messages:
         return []
 
-    unique_texts: List[str] = []
-    seen = set()
-    for msg in messages:
-        key = msg.content.strip()
-        if key and key not in seen:
-            seen.add(key)
-            unique_texts.append(key)
+    def dedup_texts(items: Sequence[CollectedMessage]) -> List[str]:
+        out: List[str] = []
+        seen = set()
+        for msg in items:
+            key = msg.content.strip()
+            if key and key not in seen:
+                seen.add(key)
+                out.append(key)
+        return out
 
-    if len(unique_texts) <= max_examples:
-        return unique_texts
-
-    # 짧은 리액션(<=6자)은 최대 20%까지만 포함하고, 나머지는 문장 형태 샘플 우선
-    short_msgs = [t for t in unique_texts if len(t) <= 6]
-    normal_msgs = [t for t in unique_texts if len(t) > 6]
-
-    short_quota = min(len(short_msgs), max(3, max_examples // 5))
-    normal_quota = max_examples - short_quota
-
-    def pick_evenly(items: List[str], count: int) -> List[str]:
+    def pick_evenly_str(items: List[str], count: int) -> List[str]:
         if count <= 0 or not items:
             return []
         if len(items) <= count:
             return items
         step = (len(items) - 1) / max(1, count - 1)
-        picked = []
+        picked: List[str] = []
         used = set()
         for i in range(count):
             idx = round(i * step)
@@ -147,10 +160,33 @@ def _select_representative_examples(
                 picked.append(items[idx])
         return picked
 
-    selected = pick_evenly(normal_msgs, normal_quota) + pick_evenly(short_msgs, short_quota)
+    def pick_by_length(unique_texts: List[str], quota: int) -> List[str]:
+        if quota <= 0 or not unique_texts:
+            return []
+        if len(unique_texts) <= quota:
+            return unique_texts
+        short_msgs = [t for t in unique_texts if len(t) <= 6]
+        normal_msgs = [t for t in unique_texts if len(t) > 6]
+        short_quota = min(len(short_msgs), max(2, quota // 5))
+        normal_quota = quota - short_quota
+        chosen = pick_evenly_str(normal_msgs, normal_quota) + pick_evenly_str(short_msgs, short_quota)
+        if len(chosen) < quota:
+            remaining = [t for t in unique_texts if t not in set(chosen)]
+            chosen.extend(pick_evenly_str(remaining, quota - len(chosen)))
+        return chosen[:quota]
+
+    capture_texts = dedup_texts([m for m in messages if _is_capture_message(m)])
+    chat_texts = [t for t in dedup_texts([m for m in messages if not _is_capture_message(m)]) if t not in set(capture_texts)]
+
+    # 박제/갤러리·캡처 발화가 있으면 최대 25%까지 대표 예시로 반드시 포함
+    capture_quota = min(len(capture_texts), max(5, max_examples // 4)) if capture_texts else 0
+    chat_quota = max_examples - capture_quota
+
+    selected = pick_by_length(chat_texts, chat_quota) + pick_by_length(capture_texts, capture_quota)
     if len(selected) < max_examples:
-        remaining = [t for t in unique_texts if t not in set(selected)]
-        selected.extend(pick_evenly(remaining, max_examples - len(selected)))
+        used_set = set(selected)
+        leftovers = [t for t in (chat_texts + capture_texts) if t not in used_set]
+        selected.extend(pick_evenly_str(leftovers, max_examples - len(selected)))
 
     return selected[:max_examples]
 
@@ -447,17 +483,19 @@ class GeminiStyleEngine:
         if not messages:
             raise StyleEngineError("분석할 메시지가 없습니다.")
 
-        # 전체 기간에서 시간순 균등 샘플링으로 최대 max_analysis_messages(기본 800개) 투입
+        # 전체 기간에서 채팅 + 박제/갤러리 캡처를 균형 있게 시간순 샘플링해 최대 max_analysis_messages(기본 800개) 투입
         sample_for_analysis = _sample_chronologically(messages, self._max_analysis_messages)
         formatted_lines = [
-            f"{idx}. [{m.created_at.strftime('%Y-%m-%d')}] {m.content.replace(chr(10), ' / ')}"
+            f"{idx}. [{m.created_at.strftime('%Y-%m-%d')} · {'박제/갤러리' if _is_capture_message(m) else '채팅'}] "
+            f"{m.content.replace(chr(10), ' / ')}"
             for idx, m in enumerate(sample_for_analysis, start=1)
         ]
         corpus_text = "\n".join(formatted_lines)
 
         analysis_prompt = f"""
 당신은 한국어 디스코드 채팅 말투 분석 전문가입니다.
-아래는 디스코드 서버 구성원 '{member_name}'님이 '{period_label}' 시기에 실제로 작성한 메시지 {len(sample_for_analysis)}개입니다.
+아래는 디스코드 서버 구성원 '{member_name}'님이 '{period_label}' 시기에 남긴 실제 채팅 기록과 박제/상태메시지 갤러리 캡처 발화 총 {len(sample_for_analysis)}개입니다.
+('박제/갤러리'로 표기된 항목은 같은 기간의 대표 어록·상태메시지·캡처 발화이므로, 일반 '채팅'의 평소 말투와 자연스럽게 통합해 분석하세요.)
 
 메시지 목록:
 {corpus_text}
