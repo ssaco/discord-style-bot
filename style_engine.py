@@ -86,9 +86,29 @@ class ChatTurn:
     text: str
 
 
+def _sample_chronologically(
+    messages: Sequence[CollectedMessage],
+    max_count: int,
+) -> List[CollectedMessage]:
+    """전체 기간의 메시지를 시간순으로 고르게 샘플링한다(초반~후반 편향 방지)."""
+    ordered = sorted(messages, key=lambda m: m.created_at)
+    if len(ordered) <= max_count:
+        return ordered
+
+    step = (len(ordered) - 1) / max(1, max_count - 1)
+    picked: List[CollectedMessage] = []
+    seen = set()
+    for i in range(max_count):
+        idx = round(i * step)
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(ordered[idx])
+    return picked
+
+
 def _select_representative_examples(
     messages: Sequence[CollectedMessage],
-    max_examples: int = 45,
+    max_examples: int = 100,
 ) -> List[str]:
     """말투 특징이 잘 드러나는 대표 메시지 샘플을 고르게 추출한다."""
     if not messages:
@@ -250,10 +270,14 @@ class GeminiStyleEngine:
         api_key: str,
         model: str = DEFAULT_GEMINI_MODEL,
         retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
+        max_analysis_messages: int = 800,
+        max_few_shot_examples: int = 100,
     ) -> None:
         self._client = genai.Client(api_key=api_key)
         self._model = model
         self._retry_delays = tuple(retry_delays)
+        self._max_analysis_messages = max(20, max_analysis_messages)
+        self._max_few_shot_examples = max(10, max_few_shot_examples)
 
     @property
     def model(self) -> str:
@@ -392,8 +416,8 @@ class GeminiStyleEngine:
         if not messages:
             raise StyleEngineError("분석할 메시지가 없습니다.")
 
-        # 분석 프롬프트에는 최대 140개 메시지 투입
-        sample_for_analysis = list(messages[-140:]) if len(messages) > 140 else list(messages)
+        # 전체 기간에서 시간순 균등 샘플링으로 최대 max_analysis_messages(기본 800개) 투입
+        sample_for_analysis = _sample_chronologically(messages, self._max_analysis_messages)
         formatted_lines = [
             f"{idx}. [{m.created_at.strftime('%Y-%m-%d')}] {m.content.replace(chr(10), ' / ')}"
             for idx, m in enumerate(sample_for_analysis, start=1)
@@ -414,7 +438,7 @@ class GeminiStyleEngine:
   "summary": "사용자에게 보여줄 2~4줄 핵심 말투 요약 (한국어)",
   "speech_level": "반말/존댓말/혼용 여부 및 상대방 호칭 습관",
   "sentence_patterns": "문장 길이, 끊어쓰기, 띄어쓰기/맞춤법 습관, 문장부호(..., ~, !, ?) 사용 경향",
-  "frequent_expressions": ["자주 쓰는 어미", "초성(ㅋㅋ/ㅎㅎ/ㅇㅇ 등)", "추임새", "유행어/줄임말", "이모티콘 등 최대 10개"],
+  "frequent_expressions": ["자주 쓰는 어미", "초성(ㅋㅋ/ㅎㅎ/ㅇㅇ 등)", "추임새", "유행어/줄임말", "이모티콘 등 최대 16개"],
   "tone_and_vibe": "전반적인 텐션, 감정 표현, 유머 스타일, 대화 태도",
   "topics_of_era": "이 시기 메시지에 자주 등장한 관심사/화제 (없으면 '특정 화제 편중 없음')",
   "imitation_rules": [
@@ -422,7 +446,8 @@ class GeminiStyleEngine:
     "규칙 2",
     "규칙 3",
     "규칙 4",
-    "규칙 5"
+    "규칙 5",
+    "규칙 6"
   ]
 }}
 """.strip()
@@ -433,9 +458,10 @@ class GeminiStyleEngine:
                 config=types.GenerateContentConfig(
                     temperature=0.3,
                     response_mime_type="application/json",
+                    safety_settings=CHAT_SAFETY_SETTINGS,
                 ),
             )
-            raw_text = (response.text or "").strip()
+            raw_text = self._extract_response_text(response)
             if not raw_text:
                 raise StyleEngineError("Gemini가 말투 분석 결과를 비워서 반환했습니다.")
         except StyleEngineError:
@@ -444,7 +470,7 @@ class GeminiStyleEngine:
             logger.exception("Gemini 말투 분석 중 오류 발생")
             raise StyleEngineError(_format_api_error(exc, "말투 분석")) from exc
 
-        few_shot_examples = _select_representative_examples(messages, max_examples=45)
+        few_shot_examples = _select_representative_examples(messages, max_examples=self._max_few_shot_examples)
 
         try:
             data = _extract_json_block(raw_text)
@@ -452,12 +478,12 @@ class GeminiStyleEngine:
                 str(item).strip()
                 for item in (data.get("frequent_expressions") or [])
                 if str(item).strip()
-            ][:10]
+            ][:16]
             imitation_rules = [
                 str(item).strip()
                 for item in (data.get("imitation_rules") or [])
                 if str(item).strip()
-            ][:8]
+            ][:10]
 
             return StyleProfile(
                 member_name=member_name,

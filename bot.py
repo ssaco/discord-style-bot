@@ -57,6 +57,8 @@ class StylePersonaBot(discord.Client):
         self.engine = GeminiStyleEngine(
             api_key=config.gemini_api_key,
             model=config.gemini_model,
+            max_analysis_messages=config.max_analysis_messages,
+            max_few_shot_examples=config.max_few_shot_examples,
         )
         self.cache = StyleCacheStore(db_path=config.cache_db_path)
         self.sessions = SessionManager(max_history=config.max_chat_history)

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Awaitable, Callable, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 import discord
 
@@ -118,11 +119,15 @@ async def collect_member_messages(
     *,
     target_channel: Optional[discord.TextChannel] = None,
     current_channel_id: Optional[int] = None,
-    max_collected: int = 180,
-    max_scan_per_channel: int = 2000,
+    max_collected: int = 1000,
+    max_scan_per_channel: int = 10000,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> CollectionResult:
-    """지정한 구성원의 활동시기 메시지를 서버 채널에서 실시간 수집한다."""
+    """지정한 구성원의 활동시기 메시지를 서버 채널에서 실시간 수집한다.
+
+    여러 채널이 있을 때는 1차로 채널별 고르게 수집한 뒤, 목표 개수에 못 미치면
+    메시지가 더 남아 있는 활발한 채널에서 2차 추가 수집을 이어가 목표 개수까지 채운다.
+    """
     me = guild.me
     if me is None:
         raise RuntimeError("서버 내 봇 멤버 정보를 확인할 수 없습니다.")
@@ -149,27 +154,43 @@ async def collect_member_messages(
             total_messages_scanned=0,
         )
 
-    # 여러 채널을 탐색할 때 한 채널만 쏠리지 않도록 채널당 소프트 상한 계산
+    # 1차 탐색: 여러 채널에서 고르게 수집하되, 활발한 채널은 2차에서 이어서 수집할 수 있도록 커서 보관
     per_channel_target = max_collected
     if len(readable_channels) > 1:
-        per_channel_target = max(35, min(max_collected, (max_collected * 2) // len(readable_channels) + 20))
+        per_channel_target = max(200, min(max_collected, (max_collected * 2) // len(readable_channels) + 80))
 
     collected: List[CollectedMessage] = []
     scanned_channels = 0
     total_scanned = 0
+    last_progress_ts = 0.0
+
+    # (channel, remaining_scan_budget, next_before_utc, last_text)
+    continuations: List[Tuple[discord.TextChannel, int, datetime, Optional[str]]] = []
+
+    async def notify(force: bool = False, phase: str = "", ch_idx: int = 0, ch_total: int = 0) -> None:
+        nonlocal last_progress_ts
+        if not progress_callback:
+            return
+        now_ts = time.monotonic()
+        if not force and (now_ts - last_progress_ts) < 2.5:
+            return
+        last_progress_ts = now_ts
+        await progress_callback(
+            f"🔍 **{member.display_name}**님의 `{period.label}` 말투 데이터를 수집 중... {phase}"
+            f"({ch_idx}/{ch_total} 채널, 현재 **{len(collected):,}/{max_collected:,}개** 발견)"
+        )
 
     for idx, channel in enumerate(readable_channels, start=1):
         if len(collected) >= max_collected:
             break
 
-        if progress_callback and (idx == 1 or idx % 3 == 0 or idx == len(readable_channels)):
-            await progress_callback(
-                f"🔍 **{member.display_name}**님의 `{period.label}` 말투 데이터를 수집 중... "
-                f"({idx}/{len(readable_channels)} 채널 탐색, 현재 {len(collected)}개 발견)"
-            )
+        await notify(force=(idx == 1), ch_idx=idx, ch_total=len(readable_channels))
 
         channel_found = 0
+        channel_scanned = 0
         last_text: Optional[str] = None
+        last_seen_created_at: Optional[datetime] = None
+        hit_soft_cap = False
         scanned_channels += 1
 
         try:
@@ -180,6 +201,12 @@ async def collect_member_messages(
                 oldest_first=False,
             ):
                 total_scanned += 1
+                channel_scanned += 1
+                last_seen_created_at = msg.created_at
+
+                if channel_scanned % 1000 == 0:
+                    await notify(ch_idx=idx, ch_total=len(readable_channels))
+
                 if msg.author.id != member.id:
                     continue
 
@@ -201,13 +228,64 @@ async def collect_member_messages(
                 )
                 channel_found += 1
 
-                if len(collected) >= max_collected or channel_found >= per_channel_target:
+                if len(collected) >= max_collected:
+                    break
+                if channel_found >= per_channel_target:
+                    hit_soft_cap = True
                     break
         except discord.Forbidden:
             skipped_channels += 1
             logger.warning("채널 #%s 읽기 권한 부족으로 건너뜀", channel.name)
         except discord.HTTPException as exc:
             logger.warning("채널 #%s 기록 조회 중 HTTP 오류: %s", channel.name, exc)
+
+        remaining_budget = max_scan_per_channel - channel_scanned
+        if hit_soft_cap and remaining_budget > 0 and last_seen_created_at is not None:
+            continuations.append((channel, remaining_budget, last_seen_created_at, last_text))
+
+    # 2차 추가 수집: 1차에서 목표치를 못 채웠고, 더 읽을 메시지가 남은 활발한 채널이 있다면 이어서 수집
+    if len(collected) < max_collected and continuations:
+        for idx, (channel, remaining_budget, before_cursor, last_text) in enumerate(continuations, start=1):
+            if len(collected) >= max_collected:
+                break
+
+            await notify(force=True, phase="[활발한 채널 추가 수집] ", ch_idx=idx, ch_total=len(continuations))
+            channel_scanned = 0
+            try:
+                async for msg in channel.history(
+                    limit=remaining_budget,
+                    after=period.after_utc,
+                    before=before_cursor,
+                    oldest_first=False,
+                ):
+                    total_scanned += 1
+                    channel_scanned += 1
+
+                    if channel_scanned % 1000 == 0:
+                        await notify(phase="[활발한 채널 추가 수집] ", ch_idx=idx, ch_total=len(continuations))
+
+                    if msg.author.id != member.id:
+                        continue
+
+                    cleaned = clean_message_content(msg)
+                    if not cleaned:
+                        continue
+
+                    if cleaned == last_text:
+                        continue
+                    last_text = cleaned
+
+                    collected.append(
+                        CollectedMessage(
+                            content=cleaned,
+                            created_at=msg.created_at.astimezone(KST),
+                            channel_name=channel.name,
+                        )
+                    )
+                    if len(collected) >= max_collected:
+                        break
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                logger.warning("채널 #%s 2차 수집 중 오류: %s", channel.name, exc)
 
     final_messages = _sample_evenly(collected, max_collected)
     return CollectionResult(

@@ -13,10 +13,12 @@ from cache_store import StyleCacheStore
 from collector import CollectedMessage, clean_message_content
 from period_parser import KST, PeriodParseError, parse_activity_period
 from session_manager import SessionManager
+from config import BotConfig
 from style_engine import (
     GeminiStyleEngine,
     StyleProfile,
     _extract_json_block,
+    _sample_chronologically,
     _select_representative_examples,
     contains_disallowed_sensitive_terms,
 )
@@ -346,11 +348,26 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
         self.assertEqual(parsed["summary"], "테스트")
 
         msgs = [
-            CollectedMessage(content=f"메시지 번호 {i} 입니다ㅋㅋ", created_at=datetime(2024, 1, 1, tzinfo=KST), channel_name="general")
-            for i in range(60)
+            CollectedMessage(
+                content=f"메시지 번호 {i} 입니다ㅋㅋ",
+                created_at=datetime(2020, 1, 1, tzinfo=KST) + timedelta(days=i),
+                channel_name="general",
+            )
+            for i in range(1000)
         ]
-        selected = _select_representative_examples(msgs, max_examples=20)
-        self.assertEqual(len(selected), 20)
+        sampled = _sample_chronologically(msgs, 800)
+        self.assertEqual(len(sampled), 800)
+        self.assertEqual(sampled[0].content, "메시지 번호 0 입니다ㅋㅋ")
+        self.assertEqual(sampled[-1].content, "메시지 번호 999 입니다ㅋㅋ")
+
+        selected = _select_representative_examples(msgs, max_examples=100)
+        self.assertEqual(len(selected), 100)
+
+        cfg = BotConfig("dummy", "dummy")
+        self.assertEqual(cfg.max_collected_messages, 1000)
+        self.assertEqual(cfg.max_scan_per_channel, 10000)
+        self.assertEqual(cfg.max_analysis_messages, 800)
+        self.assertEqual(cfg.max_few_shot_examples, 100)
 
     def test_system_instruction_contains_profile_and_examples(self) -> None:
         engine = GeminiStyleEngine(api_key="dummy-key-for-unit-test")

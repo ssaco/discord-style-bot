@@ -396,7 +396,7 @@ class StyleCacheStore:
         guild_id: int,
         member_id: int,
         period: ActivityPeriod,
-        limit: int = 120,
+        limit: int = 300,
     ) -> List[CollectedMessage]:
         """요청한 활동시기와 겹치는 캡처 이미지 학습 발화를 조회한다."""
         with self._connect() as conn:
