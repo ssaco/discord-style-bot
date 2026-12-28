@@ -304,21 +304,29 @@ class StylePersonaBot(discord.Client):
         embed.set_thumbnail(url=member.display_avatar.url)
 
         total_samples = discord_msg_count + capture_msg_count
-        source_parts = []
-        if discord_msg_count > 0:
-            source_parts.append(f"디스코드 채팅 **{discord_msg_count}개** ({scanned_channels}개 채널)")
+        source_desc = f"디스코드 채팅 **{discord_msg_count}개** ({scanned_channels}개 채널)"
         if capture_msg_count > 0:
-            source_parts.append(f"박제·갤러리/캡처 **{capture_msg_count}개**")
-        source_desc = " + ".join(source_parts) if source_parts else f"총 **{total_samples}개**"
+            source_desc += f" + 캐싱된 사진 발화 **{capture_msg_count}개**"
 
         cache_badge = (
-            f"⚡ 통합 캐시에서 즉시 불러옴 (누적 요청 **{hit_count}회**)"
+            f"⚡ 캐시에서 즉시 불러옴 (누적 요청 **{hit_count}회**)"
             if from_cache
-            else f"💾 채팅+갤러리 통합 분석 및 캐시 저장 완료 (누적 요청 **{hit_count}회**)"
+            else f"💾 새로 분석 완료 및 캐시 저장됨 (누적 요청 **{hit_count}회**)"
         )
         embed.add_field(
-            name="📊 통합 학습 데이터",
+            name="📊 학습 데이터",
             value=f"{source_desc}\n{cache_badge}",
+            inline=False,
+        )
+
+        photo_status = (
+            f"✅ 사진 학습 반영됨 (캐싱된 발화 **{capture_msg_count}개**)"
+            if capture_msg_count > 0
+            else "❌ 사진 학습 안 됨 (`/갤러리학습` 또는 `/캡처학습`으로 추가 가능)"
+        )
+        embed.add_field(
+            name="🖼️ 사진 학습 여부",
+            value=photo_status,
             inline=False,
         )
         embed.add_field(name="🗣️ 말높임 / 호칭", value=speech_level[:256], inline=True)
@@ -344,10 +352,8 @@ class StylePersonaBot(discord.Client):
         @app_commands.guild_only()
         @app_commands.describe(
             구성원="말투를 분석할 서버 구성원을 선택하세요.",
-            활동시기="분석할 시기 (예: 2024, 2024-03, 2024-01 ~ 2024-06, 2024 상반기, 최근 3개월, 전체)",
+            활동시기="분석할 시기 (예: 2024, 2024-03, 2020~2023전체, 2024 상반기, 최근 3개월, 전체)",
             채널="(선택) 특정 채널의 메시지만 분석하고 싶을 때 지정하세요. 비우면 전체 채널을 탐색합니다.",
-            캡처이미지="(선택) 채팅 캡처 이미지를 함께 첨부하면 이미지 속 말투도 같이 학습합니다.",
-            화자이름="(선택) 캡처 이미지 속 닉네임이 현재 디스코드 이름과 다를 때 입력하세요.",
             새로분석="(선택) True로 설정하면 저장된 캐시를 무시하고 처음부터 다시 분석합니다.",
         )
         async def start_chat(
@@ -355,8 +361,6 @@ class StylePersonaBot(discord.Client):
             구성원: discord.Member,
             활동시기: str,
             채널: Optional[discord.TextChannel] = None,
-            캡처이미지: Optional[discord.Attachment] = None,
-            화자이름: Optional[str] = None,
             새로분석: bool = False,
         ) -> None:
             if interaction.guild is None or interaction.channel is None:
@@ -399,8 +403,8 @@ class StylePersonaBot(discord.Client):
                     except discord.HTTPException:
                         pass
 
-                # 1. 캐시 조회 (새 캡처 첨부가 없고 새로분석=False일 때)
-                if 캡처이미지 is None and not 새로분석:
+                # 1. 캐시 조회 (새로분석=False일 때)
+                if not 새로분석:
                     cached = self.cache.get_cached_profile(
                         guild_id=interaction.guild.id,
                         member_id=구성원.id,
@@ -409,7 +413,7 @@ class StylePersonaBot(discord.Client):
                         open_ttl_hours=self.config.open_period_cache_ttl_hours,
                     )
                     if cached is not None:
-                        # 같은 기간에 /갤러리학습·/캡처학습으로 새로 저장된 캐시가 아직 반영되지 않았는지 확인
+                        # 같은 기간에 /갤러리학습·/캡처학습으로 새로 캐싱된 사진 데이터가 아직 반영되지 않았는지 확인
                         existing_captures = self.cache.get_capture_messages(
                             guild_id=interaction.guild.id,
                             member_id=구성원.id,
@@ -442,21 +446,7 @@ class StylePersonaBot(discord.Client):
                             await interaction.edit_original_response(content=None, embed=embed)
                             return
 
-                # 2. 선택적 첨부 캡처 이미지 학습
-                if 캡처이미지 is not None:
-                    await update_status(
-                        f"🖼️ 첨부한 채팅 캡처 이미지에서 **{구성원.display_name}**님의 발화를 읽고 있어요..."
-                    )
-                    await self._ingest_screenshot_attachments(
-                        guild_id=interaction.guild.id,
-                        member=구성원,
-                        period=period,
-                        attachments=[캡처이미지],
-                        speaker_alias=화자이름,
-                        uploaded_by=interaction.user.display_name,
-                    )
-
-                # 3. 디스코드 채널 기록 실시간 수집
+                # 2. 디스코드 채널 기록 실시간 수집 (/시작에서는 사진 학습을 실행하지 않음)
                 await update_status(
                     f"🔍 **{구성원.display_name}**님의 `{period.label}` 메시지를 불러오고 있어요..."
                 )
@@ -471,7 +461,7 @@ class StylePersonaBot(discord.Client):
                     progress_callback=update_status,
                 )
 
-                # 4. 같은 기간에 캐싱된 갤러리/캡처 학습 발화 병합
+                # 3. 이미 캐싱된 사진 학습 발화가 같은 기간에 있다면 함께 병합
                 capture_messages = self.cache.get_capture_messages(
                     guild_id=interaction.guild.id,
                     member_id=구성원.id,

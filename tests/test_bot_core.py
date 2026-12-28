@@ -412,9 +412,9 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
         self.assertEqual(sum(1 for t in blended_examples if t.startswith("박제 레전드 어록")), 20)
 
         cfg = BotConfig("dummy", "dummy")
-        self.assertEqual(cfg.max_collected_messages, 500)
-        self.assertEqual(cfg.max_scan_per_channel, 5000)
-        self.assertEqual(cfg.max_analysis_messages, 500)
+        self.assertEqual(cfg.max_collected_messages, 300)
+        self.assertEqual(cfg.max_scan_per_channel, 3000)
+        self.assertEqual(cfg.max_analysis_messages, 300)
         self.assertEqual(cfg.max_few_shot_examples, 100)
 
     def test_system_instruction_contains_profile_and_examples(self) -> None:

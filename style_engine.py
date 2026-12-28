@@ -306,7 +306,7 @@ class GeminiStyleEngine:
         api_key: str,
         model: str = DEFAULT_GEMINI_MODEL,
         retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
-        max_analysis_messages: int = 500,
+        max_analysis_messages: int = 300,
         max_few_shot_examples: int = 100,
     ) -> None:
         self._client = genai.Client(api_key=api_key)
