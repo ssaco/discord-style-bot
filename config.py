@@ -57,9 +57,9 @@ class BotConfig:
     gemini_api_key: str
     gemini_model: str = "gemini-3.5-flash-lite"
     guild_id: Optional[int] = None
-    max_collected_messages: int = 1000
-    max_scan_per_channel: int = 10000
-    max_analysis_messages: int = 800
+    max_collected_messages: int = 500
+    max_scan_per_channel: int = 5000
+    max_analysis_messages: int = 500
     max_few_shot_examples: int = 100
     max_chat_history: int = 24
     cache_db_path: str = "data/bot_cache.db"
@@ -96,9 +96,9 @@ def load_config() -> BotConfig:
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
         guild_id=_parse_optional_int("GUILD_ID"),
-        max_collected_messages=_parse_int("MAX_COLLECTED_MESSAGES", 1000, minimum=10),
-        max_scan_per_channel=_parse_int("MAX_SCAN_PER_CHANNEL", 10000, minimum=100),
-        max_analysis_messages=_parse_int("MAX_ANALYSIS_MESSAGES", 800, minimum=20),
+        max_collected_messages=_parse_int("MAX_COLLECTED_MESSAGES", 500, minimum=10),
+        max_scan_per_channel=_parse_int("MAX_SCAN_PER_CHANNEL", 5000, minimum=100),
+        max_analysis_messages=_parse_int("MAX_ANALYSIS_MESSAGES", 500, minimum=20),
         max_few_shot_examples=_parse_int("MAX_FEW_SHOT_EXAMPLES", 100, minimum=10),
         max_chat_history=_parse_int("MAX_CHAT_HISTORY", 24, minimum=4),
         cache_db_path=os.getenv("CACHE_DB_PATH", "data/bot_cache.db").strip() or "data/bot_cache.db",

@@ -175,8 +175,8 @@ async def collect_member_messages(
     *,
     target_channel: Optional[discord.TextChannel] = None,
     current_channel_id: Optional[int] = None,
-    max_collected: int = 1000,
-    max_scan_per_channel: int = 10000,
+    max_collected: int = 500,
+    max_scan_per_channel: int = 5000,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> CollectionResult:
     """지정한 구성원의 활동시기 메시지를 서버 채널에서 실시간 수집한다.
