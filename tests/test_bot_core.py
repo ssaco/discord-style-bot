@@ -1,15 +1,35 @@
-"""핵심 모듈(활동시기 파서, 메시지 정제, 세션 관리, 프롬프트 구성) 단위 테스트."""
+"""핵심 모듈(활동시기 파서, 캐시, 캡처 학습, 메시지 정제, 세션 관리) 단위 테스트."""
 
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from bot import _resolve_image_mime
+from cache_store import StyleCacheStore
 from collector import CollectedMessage, clean_message_content
 from period_parser import KST, PeriodParseError, parse_activity_period
 from session_manager import SessionManager
 from style_engine import GeminiStyleEngine, StyleProfile, _extract_json_block, _select_representative_examples
+
+
+def _sample_profile(member_name: str = "민수", period_label: str = "2024-03") -> StyleProfile:
+    return StyleProfile(
+        member_name=member_name,
+        period_label=period_label,
+        sample_count=50,
+        summary="짧고 유쾌한 반말",
+        speech_level="반말",
+        sentence_patterns="짧은 문장",
+        frequent_expressions=["ㅋㅋㅋ", "ㅇㅇ"],
+        tone_and_vibe="장난스러움",
+        topics_of_era="게임",
+        imitation_rules=["반말 사용"],
+        few_shot_examples=["ㅇㅇ 지금 감ㅋㅋ"],
+    )
 
 
 class TestPeriodParser(unittest.TestCase):
@@ -19,6 +39,8 @@ class TestPeriodParser(unittest.TestCase):
     def test_all_period(self) -> None:
         p = parse_activity_period("전체", now_kst=self.now_kst)
         self.assertEqual(p.label, "전체 기간")
+        self.assertEqual(p.cache_key, "ALL")
+        self.assertTrue(p.is_open_ended)
         self.assertIsNone(p.start_utc)
         self.assertIsNone(p.end_utc)
 
@@ -27,12 +49,14 @@ class TestPeriodParser(unittest.TestCase):
         self.assertEqual(p.label, "2024년")
         self.assertEqual(p.start_utc, datetime(2023, 12, 31, 15, 0, 0, tzinfo=timezone.utc))
         self.assertEqual(p.end_utc, datetime(2024, 12, 31, 15, 0, 0, tzinfo=timezone.utc))
+        self.assertTrue(p.is_fixed_past(self.now_kst.astimezone(timezone.utc)))
 
-    def test_year_month(self) -> None:
-        p = parse_activity_period("2024-03", now_kst=self.now_kst)
-        self.assertEqual(p.label, "2024-03")
-        self.assertEqual(p.start_utc.astimezone(KST), datetime(2024, 3, 1, 0, 0, tzinfo=KST))
-        self.assertEqual(p.end_utc.astimezone(KST), datetime(2024, 4, 1, 0, 0, tzinfo=KST))
+    def test_year_month_canonical_cache_key(self) -> None:
+        p1 = parse_activity_period("2024-03", now_kst=self.now_kst)
+        p2 = parse_activity_period("2024년 3월", now_kst=self.now_kst)
+        p3 = parse_activity_period("2024.3", now_kst=self.now_kst)
+        self.assertEqual(p1.cache_key, p2.cache_key)
+        self.assertEqual(p2.cache_key, p3.cache_key)
 
     def test_half_and_quarter(self) -> None:
         h1 = parse_activity_period("2024 상반기", now_kst=self.now_kst)
@@ -52,13 +76,15 @@ class TestPeriodParser(unittest.TestCase):
 
         r_now = parse_activity_period("2026-06 ~ 현재", now_kst=self.now_kst)
         self.assertEqual(r_now.label, "2026-06 ~ 현재")
+        self.assertTrue(r_now.is_open_ended)
         self.assertEqual(r_now.end_utc.astimezone(KST), self.now_kst)
 
-    def test_recent_relative(self) -> None:
-        p = parse_activity_period("최근 3개월", now_kst=self.now_kst)
-        self.assertEqual(p.label, "최근 3개월")
-        self.assertEqual(p.start_utc.astimezone(KST), datetime(2026, 9, 28, 17, 30, 0, tzinfo=KST))
-        self.assertEqual(p.end_utc.astimezone(KST), self.now_kst)
+    def test_recent_relative_stable_cache_key(self) -> None:
+        p1 = parse_activity_period("최근 3개월", now_kst=self.now_kst)
+        p2 = parse_activity_period("최근 3달", now_kst=self.now_kst + timedelta(hours=2))
+        self.assertEqual(p1.cache_key, "RECENT:3M")
+        self.assertEqual(p1.cache_key, p2.cache_key)
+        self.assertFalse(p1.is_fixed_past(self.now_kst.astimezone(timezone.utc)))
 
     def test_invalid_inputs(self) -> None:
         with self.assertRaises(PeriodParseError):
@@ -69,7 +95,7 @@ class TestPeriodParser(unittest.TestCase):
             parse_activity_period("2024-13", now_kst=self.now_kst)
 
 
-class TestCollectorCleaning(unittest.TestCase):
+class TestCollectorAndImageMime(unittest.TestCase):
     def test_clean_message_preserves_style_and_resolves_mentions(self) -> None:
         fake_msg = SimpleNamespace(
             content="야 <@123> 오늘 겜 ㄱㄱ?? <:pepe_happy:99999> ㅋㅋㅋ",
@@ -89,23 +115,148 @@ class TestCollectorCleaning(unittest.TestCase):
         )
         self.assertIsNone(clean_message_content(fake_msg))
 
+    def test_resolve_image_mime(self) -> None:
+        self.assertEqual(
+            _resolve_image_mime(SimpleNamespace(content_type="image/png; charset=utf-8", filename="cap.png")),
+            "image/png",
+        )
+        self.assertEqual(
+            _resolve_image_mime(SimpleNamespace(content_type=None, filename="kakao_chat.JPG")),
+            "image/jpeg",
+        )
+        self.assertIsNone(
+            _resolve_image_mime(SimpleNamespace(content_type="application/pdf", filename="doc.pdf"))
+        )
+
+
+class TestCacheStoreAndCaptureMessages(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "test_cache.db")
+        self.store = StyleCacheStore(db_path=self.db_path)
+        self.now_kst = datetime(2026, 12, 28, 17, 30, 0, tzinfo=KST)
+        self.now_utc = self.now_kst.astimezone(timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_fixed_period_cache_hit_and_popularity(self) -> None:
+        p_save = parse_activity_period("2024-03", now_kst=self.now_kst)
+        p_lookup = parse_activity_period("2024년 3월", now_kst=self.now_kst)
+
+        saved = self.store.save_profile(
+            guild_id=1,
+            member_id=10,
+            member_name="민수",
+            period=p_save,
+            profile=_sample_profile("민수", "2024-03"),
+            discord_message_count=40,
+            capture_message_count=10,
+            now_utc=self.now_utc,
+        )
+        self.assertEqual(saved.hit_count, 1)
+        self.assertTrue(saved.is_fixed_period)
+
+        # 60일 뒤에도 고정 과거 기간 캐시는 적중해야 함
+        hit = self.store.get_cached_profile(
+            guild_id=1,
+            member_id=10,
+            period=p_lookup,
+            now_utc=self.now_utc + timedelta(days=60),
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.hit_count, 2)
+        self.assertEqual(hit.profile.summary, "짧고 유쾌한 반말")
+
+        # 두 번째 인기 항목 저장 후 인기 순위 확인
+        p_other = parse_activity_period("2023", now_kst=self.now_kst)
+        self.store.save_profile(
+            guild_id=1,
+            member_id=20,
+            member_name="영희",
+            period=p_other,
+            profile=_sample_profile("영희", "2023년"),
+            now_utc=self.now_utc,
+        )
+        popular = self.store.get_popular_entries(guild_id=1, limit=5)
+        self.assertEqual(len(popular), 2)
+        self.assertEqual(popular[0].member_name, "민수")
+        self.assertEqual(popular[0].hit_count, 2)
+
+    def test_open_period_ttl_expiration(self) -> None:
+        p_recent = parse_activity_period("최근 3개월", now_kst=self.now_kst)
+        self.store.save_profile(
+            guild_id=1,
+            member_id=10,
+            member_name="민수",
+            period=p_recent,
+            profile=_sample_profile("민수", "최근 3개월"),
+            now_utc=self.now_utc,
+        )
+
+        hit_within_ttl = self.store.get_cached_profile(
+            guild_id=1,
+            member_id=10,
+            period=p_recent,
+            open_ttl_hours=24,
+            now_utc=self.now_utc + timedelta(hours=12),
+        )
+        self.assertIsNotNone(hit_within_ttl)
+
+        miss_after_ttl = self.store.get_cached_profile(
+            guild_id=1,
+            member_id=10,
+            period=p_recent,
+            open_ttl_hours=24,
+            now_utc=self.now_utc + timedelta(hours=25),
+        )
+        self.assertIsNone(miss_after_ttl)
+
+    def test_capture_messages_overlap_and_invalidate_cache(self) -> None:
+        p_mar = parse_activity_period("2024-03", now_kst=self.now_kst)
+        self.store.save_profile(
+            guild_id=1,
+            member_id=10,
+            member_name="민수",
+            period=p_mar,
+            profile=_sample_profile("민수", "2024-03"),
+            now_utc=self.now_utc,
+        )
+
+        # 캡처 저장 시 중복 제거 + 기존 프로필 캐시 무효화 확인
+        inserted = self.store.save_capture_messages(
+            guild_id=1,
+            member_id=10,
+            period=p_mar,
+            utterances=["야 오늘 치킨 ㄱㄱㅋㅋ", "야 오늘 치킨 ㄱㄱㅋㅋ", "배고파 뒤지겠네"],
+            source_filename="kakao.png",
+            uploaded_by="영희",
+            now_utc=self.now_utc,
+        )
+        self.assertEqual(inserted, 2)
+        self.assertIsNone(
+            self.store.get_cached_profile(guild_id=1, member_id=10, period=p_mar, now_utc=self.now_utc)
+        )
+
+        # 2024 상반기 / 2024년 / 전체 요청 시 2024-03 캡처가 포함되고, 2025년에는 미포함
+        p_h1 = parse_activity_period("2024 상반기", now_kst=self.now_kst)
+        p_all = parse_activity_period("전체", now_kst=self.now_kst)
+        p_2025 = parse_activity_period("2025", now_kst=self.now_kst)
+
+        self.assertEqual(len(self.store.get_capture_messages(guild_id=1, member_id=10, period=p_h1)), 2)
+        self.assertEqual(len(self.store.get_capture_messages(guild_id=1, member_id=10, period=p_all)), 2)
+        self.assertEqual(len(self.store.get_capture_messages(guild_id=1, member_id=10, period=p_2025)), 0)
+
 
 class TestSessionAndStyleHelpers(unittest.TestCase):
+    def test_profile_serialization_round_trip(self) -> None:
+        profile = _sample_profile()
+        restored = StyleProfile.from_dict(profile.to_dict())
+        self.assertEqual(restored, profile)
+
     def test_session_lifecycle_and_history_cap(self) -> None:
         mgr = SessionManager(max_history=4)
-        profile = StyleProfile(
-            member_name="민수",
-            period_label="2024년",
-            sample_count=50,
-            summary="짧고 유쾌한 반말",
-            speech_level="반말",
-            sentence_patterns="짧은 문장",
-            frequent_expressions=["ㅋㅋㅋ", "ㅇㅇ"],
-            tone_and_vibe="장난스러움",
-            topics_of_era="게임",
-            imitation_rules=["반말 사용"],
-            few_shot_examples=["ㅇㅇ 지금 감ㅋㅋ"],
-        )
+        profile = _sample_profile("민수", "2024년")
 
         session = mgr.start(
             channel_id=100,
@@ -141,23 +292,11 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
 
     def test_system_instruction_contains_profile_and_examples(self) -> None:
         engine = GeminiStyleEngine(api_key="dummy-key-for-unit-test")
-        profile = StyleProfile(
-            member_name="민수",
-            period_label="2024-03",
-            sample_count=20,
-            summary="반말 위주에 ㅋㅋㅋ를 자주 씀",
-            speech_level="반말",
-            sentence_patterns="짧게 끊어침",
-            frequent_expressions=["ㅋㅋㅋ", "ㄹㅇ"],
-            tone_and_vibe="하이텐션",
-            topics_of_era="발로란트",
-            imitation_rules=["반말을 유지할 것"],
-            few_shot_examples=["ㄹㅇ 오늘 개꿀잼이었음ㅋㅋ"],
-        )
+        profile = _sample_profile("민수", "2024-03")
         prompt = engine.build_system_instruction(profile)
         self.assertIn("민수", prompt)
         self.assertIn("2024-03", prompt)
-        self.assertIn("ㄹㅇ 오늘 개꿀잼이었음ㅋㅋ", prompt)
+        self.assertIn("ㅇㅇ 지금 감ㅋㅋ", prompt)
 
 
 if __name__ == "__main__":

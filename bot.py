@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import List, Optional, Sequence, Tuple
 
 import discord
 from discord import app_commands
 
-from collector import clean_message_content, collect_member_messages
+from cache_store import StyleCacheStore
+from collector import CollectedMessage, clean_message_content, collect_member_messages
 from config import BotConfig, load_config
-from period_parser import PeriodParseError, parse_activity_period
+from period_parser import ActivityPeriod, PeriodParseError, parse_activity_period
 from session_manager import SessionManager
 from style_engine import GeminiStyleEngine, StyleEngineError
 
@@ -20,9 +21,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger("style-bot")
 
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10MB
+EXT_MIME_MAP = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _resolve_image_mime(attachment: discord.Attachment) -> Optional[str]:
+    """첨부파일이 지원되는 이미지 형식인지 확인하고 MIME 타입을 반환한다."""
+    ct = (attachment.content_type or "").split(";")[0].strip().lower()
+    if ct in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+        return ct
+    filename = (attachment.filename or "").lower()
+    for ext, mime in EXT_MIME_MAP.items():
+        if filename.endswith(ext):
+            return mime
+    return None
+
 
 class StylePersonaBot(discord.Client):
-    """구성원별·시기별 말투를 분석하고 대화하는 디스코드 봇."""
+    """구성원별·시기별 말투를 분석(텍스트+캡처 이미지)하고 캐싱해 대화하는 디스코드 봇."""
 
     def __init__(self, config: BotConfig) -> None:
         intents = discord.Intents.default()
@@ -36,6 +58,7 @@ class StylePersonaBot(discord.Client):
             api_key=config.gemini_api_key,
             model=config.gemini_model,
         )
+        self.cache = StyleCacheStore(db_path=config.cache_db_path)
         self.sessions = SessionManager(max_history=config.max_chat_history)
 
         self._register_commands()
@@ -51,30 +74,160 @@ class StylePersonaBot(discord.Client):
             logger.info("전역 슬래시 명령어 %d개 동기화 완료 (반영까지 최대 몇 분 소요 가능)", len(synced))
 
     async def on_ready(self) -> None:
-        logger.info("봇 로그인 완료: %s (ID: %s) | 모델: %s", self.user, self.user.id if self.user else "-", self.engine.model)
+        logger.info(
+            "봇 로그인 완료: %s (ID: %s) | 모델: %s | 캐시DB: %s",
+            self.user,
+            self.user.id if self.user else "-",
+            self.engine.model,
+            self.config.cache_db_path,
+        )
         await self.change_presence(
             activity=discord.Activity(
                 type=discord.ActivityType.listening,
-                name="/시작 으로 말투 대화",
+                name="/시작 · /캡처학습 · /인기목록",
             )
         )
+
+    async def _ingest_screenshot_attachments(
+        self,
+        *,
+        guild_id: int,
+        member: discord.Member,
+        period: ActivityPeriod,
+        attachments: Sequence[discord.Attachment],
+        speaker_alias: Optional[str],
+        uploaded_by: str,
+    ) -> Tuple[int, int, List[str], List[str]]:
+        """첨부된 채팅 캡처 이미지들에서 대상 구성원 발화를 추출해 저장한다.
+
+        Returns:
+            (새로 저장된 발화 수, 추출된 총 발화 수, 미리보기 샘플, 참고 메모 목록)
+        """
+        target_names: List[str] = []
+        for candidate in (speaker_alias, member.display_name, member.global_name, member.name):
+            if candidate and candidate.strip():
+                target_names.append(candidate.strip())
+
+        total_saved = 0
+        total_extracted = 0
+        preview_samples: List[str] = []
+        notes: List[str] = []
+
+        for attachment in attachments:
+            mime_type = _resolve_image_mime(attachment)
+            if mime_type is None:
+                raise StyleEngineError(
+                    f"`{attachment.filename}`은 지원하지 않는 이미지 형식입니다. (PNG, JPG, WEBP, GIF만 지원)"
+                )
+            if attachment.size > MAX_IMAGE_BYTES:
+                raise StyleEngineError(
+                    f"`{attachment.filename}` 파일 크기가 10MB를 초과합니다."
+                )
+
+            image_bytes = await attachment.read()
+            result = await self.engine.extract_messages_from_screenshot(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                target_names=target_names,
+            )
+
+            total_extracted += len(result.messages)
+            if result.messages:
+                saved = self.cache.save_capture_messages(
+                    guild_id=guild_id,
+                    member_id=member.id,
+                    period=period,
+                    utterances=result.messages,
+                    source_filename=attachment.filename,
+                    uploaded_by=uploaded_by,
+                )
+                total_saved += saved
+                for msg in result.messages:
+                    if len(preview_samples) < 5:
+                        preview_samples.append(msg)
+            if result.notes:
+                notes.append(f"`{attachment.filename}`: {result.notes}")
+
+        return total_saved, total_extracted, preview_samples, notes
+
+    def _build_start_embed(
+        self,
+        *,
+        member: discord.Member,
+        period_label: str,
+        summary: str,
+        speech_level: str,
+        tone_and_vibe: str,
+        frequent_expressions: Sequence[str],
+        discord_msg_count: int,
+        capture_msg_count: int,
+        scanned_channels: int,
+        from_cache: bool,
+        hit_count: int,
+        replaced_prev: bool,
+    ) -> discord.Embed:
+        embed = discord.Embed(
+            title=f"💬 {member.display_name} ({period_label}) 말투 대화 시작!",
+            description=summary,
+            color=discord.Color.gold() if from_cache else discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=member.display_avatar.url)
+
+        total_samples = discord_msg_count + capture_msg_count
+        source_parts = []
+        if discord_msg_count > 0:
+            source_parts.append(f"디스코드 채팅 **{discord_msg_count}개** ({scanned_channels}개 채널)")
+        if capture_msg_count > 0:
+            source_parts.append(f"캡처 이미지 **{capture_msg_count}개**")
+        source_desc = " + ".join(source_parts) if source_parts else f"총 **{total_samples}개**"
+
+        cache_badge = (
+            f"⚡ 캐시에서 즉시 불러옴 (누적 요청 **{hit_count}회**)"
+            if from_cache
+            else f"💾 새로 분석 완료 및 캐시 저장됨 (누적 요청 **{hit_count}회**)"
+        )
+        embed.add_field(
+            name="📊 분석 데이터",
+            value=f"{source_desc}\n{cache_badge}",
+            inline=False,
+        )
+        embed.add_field(name="🗣️ 말높임 / 호칭", value=speech_level[:256], inline=True)
+        embed.add_field(name="✨ 분위기 / 텐션", value=tone_and_vibe[:256], inline=True)
+
+        if frequent_expressions:
+            expr_preview = ", ".join(f"`{e}`" for e in frequent_expressions[:8])
+            embed.add_field(name="🏷️ 자주 쓰는 표현", value=expr_preview[:1024], inline=False)
+
+        footer_parts = ["이제 이 채널에서 말을 걸면 해당 말투로 대답해요! 종료하려면 /중단 을 입력하세요."]
+        if total_samples < 10:
+            footer_parts.insert(0, "⚠️ 학습된 메시지가 적어 정확도가 낮을 수 있어요(/캡처학습 으로 보강 가능).")
+        if replaced_prev:
+            footer_parts.insert(0, "ℹ️ 기존에 진행 중이던 대화를 새 말투로 전환했습니다.")
+        embed.set_footer(text=" ".join(footer_parts))
+        return embed
 
     def _register_commands(self) -> None:
         @self.tree.command(
             name="시작",
-            description="서버 구성원의 특정 활동시기 말투를 분석해 이 채널에서 대화를 시작합니다.",
+            description="서버 구성원의 특정 활동시기 말투를 분석(또는 캐시 로드)해 대화를 시작합니다.",
         )
         @app_commands.guild_only()
         @app_commands.describe(
             구성원="말투를 분석할 서버 구성원을 선택하세요.",
             활동시기="분석할 시기 (예: 2024, 2024-03, 2024-01 ~ 2024-06, 2024 상반기, 최근 3개월, 전체)",
             채널="(선택) 특정 채널의 메시지만 분석하고 싶을 때 지정하세요. 비우면 전체 채널을 탐색합니다.",
+            캡처이미지="(선택) 채팅 캡처 이미지를 함께 첨부하면 이미지 속 말투도 같이 학습합니다.",
+            화자이름="(선택) 캡처 이미지 속 닉네임이 현재 디스코드 이름과 다를 때 입력하세요.",
+            새로분석="(선택) True로 설정하면 저장된 캐시를 무시하고 처음부터 다시 분석합니다.",
         )
         async def start_chat(
             interaction: discord.Interaction,
             구성원: discord.Member,
             활동시기: str,
             채널: Optional[discord.TextChannel] = None,
+            캡처이미지: Optional[discord.Attachment] = None,
+            화자이름: Optional[str] = None,
+            새로분석: bool = False,
         ) -> None:
             if interaction.guild is None or interaction.channel is None:
                 await interaction.response.send_message(
@@ -97,6 +250,8 @@ class StylePersonaBot(discord.Client):
                 return
 
             channel_id = interaction.channel.id
+            channel_scope_id = 채널.id if 채널 else 0
+
             if self.sessions.is_starting(channel_id):
                 await interaction.response.send_message(
                     "⏳ 이미 이 채널에서 말투를 분석하고 있어요. 잠시만 기다려 주세요!",
@@ -114,10 +269,60 @@ class StylePersonaBot(discord.Client):
                     except discord.HTTPException:
                         pass
 
+                # 1. 캐시 조회 (새 캡처 첨부가 없고 새로분석=False일 때)
+                if 캡처이미지 is None and not 새로분석:
+                    cached = self.cache.get_cached_profile(
+                        guild_id=interaction.guild.id,
+                        member_id=구성원.id,
+                        period=period,
+                        channel_scope_id=channel_scope_id,
+                        open_ttl_hours=self.config.open_period_cache_ttl_hours,
+                    )
+                    if cached is not None:
+                        replaced_prev = self.sessions.get(channel_id) is not None
+                        self.sessions.start(
+                            channel_id=channel_id,
+                            guild_id=interaction.guild.id,
+                            target_member_id=구성원.id,
+                            target_member_name=구성원.display_name,
+                            started_by_name=interaction.user.display_name,
+                            profile=cached.profile,
+                        )
+                        embed = self._build_start_embed(
+                            member=구성원,
+                            period_label=cached.period_label,
+                            summary=cached.profile.summary,
+                            speech_level=cached.profile.speech_level,
+                            tone_and_vibe=cached.profile.tone_and_vibe,
+                            frequent_expressions=cached.profile.frequent_expressions,
+                            discord_msg_count=cached.discord_message_count,
+                            capture_msg_count=cached.capture_message_count,
+                            scanned_channels=cached.scanned_channels,
+                            from_cache=True,
+                            hit_count=cached.hit_count,
+                            replaced_prev=replaced_prev,
+                        )
+                        await interaction.edit_original_response(content=None, embed=embed)
+                        return
+
+                # 2. 선택적 첨부 캡처 이미지 학습
+                if 캡처이미지 is not None:
+                    await update_status(
+                        f"🖼️ 첨부한 채팅 캡처 이미지에서 **{구성원.display_name}**님의 발화를 읽고 있어요..."
+                    )
+                    await self._ingest_screenshot_attachments(
+                        guild_id=interaction.guild.id,
+                        member=구성원,
+                        period=period,
+                        attachments=[캡처이미지],
+                        speaker_alias=화자이름,
+                        uploaded_by=interaction.user.display_name,
+                    )
+
+                # 3. 디스코드 채널 기록 실시간 수집
                 await update_status(
                     f"🔍 **{구성원.display_name}**님의 `{period.label}` 메시지를 불러오고 있어요..."
                 )
-
                 collection = await collect_member_messages(
                     interaction.guild,
                     구성원,
@@ -129,26 +334,50 @@ class StylePersonaBot(discord.Client):
                     progress_callback=update_status,
                 )
 
-                if not collection.messages:
+                # 4. 저장된 캡처 이미지 발화 병합
+                capture_messages = self.cache.get_capture_messages(
+                    guild_id=interaction.guild.id,
+                    member_id=구성원.id,
+                    period=period,
+                )
+
+                combined_messages: List[CollectedMessage] = sorted(
+                    list(collection.messages) + list(capture_messages),
+                    key=lambda m: m.created_at,
+                )
+
+                if not combined_messages:
                     scope_desc = f"`#{채널.name}` 채널" if 채널 else f"읽기 가능한 {collection.scanned_channels}개 채널"
                     await interaction.edit_original_response(
                         content=(
                             f"😢 **{구성원.display_name}**님의 `{period.label}` 기간 메시지를 찾지 못했어요.\n"
                             f"- 탐색 범위: {scope_desc} (총 {collection.total_messages_scanned:,}개 메시지 확인)\n"
-                            "- 활동시기를 더 넓히거나(`전체`, `최근 6개월` 등), 봇의 채널 읽기/메시지 기록 보기 권한을 확인해 주세요."
+                            "- 활동시기를 더 넓히거나(`전체`, `최근 6개월` 등), `/캡처학습`으로 채팅 캡처 이미지를 먼저 학습시켜 보세요!"
                         )
                     )
                     return
 
                 await update_status(
-                    f"🧠 **{구성원.display_name}**님의 `{period.label}` 메시지 **{len(collection.messages)}개**를 수집했어요!\n"
-                    "말투 특징을 분석하고 있습니다..."
+                    f"🧠 **{구성원.display_name}**님의 `{period.label}` 데이터 "
+                    f"(디스코드 {len(collection.messages)}개 + 캡처 {len(capture_messages)}개)를 분석하고 있습니다..."
                 )
 
                 profile = await self.engine.analyze_style(
                     member_name=구성원.display_name,
                     period_label=period.label,
-                    messages=collection.messages,
+                    messages=combined_messages,
+                )
+
+                saved_entry = self.cache.save_profile(
+                    guild_id=interaction.guild.id,
+                    member_id=구성원.id,
+                    member_name=구성원.display_name,
+                    period=period,
+                    profile=profile,
+                    channel_scope_id=channel_scope_id,
+                    scanned_channels=collection.scanned_channels,
+                    discord_message_count=len(collection.messages),
+                    capture_message_count=len(capture_messages),
                 )
 
                 replaced_prev = self.sessions.get(channel_id) is not None
@@ -161,34 +390,20 @@ class StylePersonaBot(discord.Client):
                     profile=profile,
                 )
 
-                embed = discord.Embed(
-                    title=f"💬 {구성원.display_name} ({period.label}) 말투 대화 시작!",
-                    description=profile.summary,
-                    color=discord.Color.blurple(),
+                embed = self._build_start_embed(
+                    member=구성원,
+                    period_label=period.label,
+                    summary=profile.summary,
+                    speech_level=profile.speech_level,
+                    tone_and_vibe=profile.tone_and_vibe,
+                    frequent_expressions=profile.frequent_expressions,
+                    discord_msg_count=len(collection.messages),
+                    capture_msg_count=len(capture_messages),
+                    scanned_channels=collection.scanned_channels,
+                    from_cache=False,
+                    hit_count=saved_entry.hit_count,
+                    replaced_prev=replaced_prev,
                 )
-                embed.set_thumbnail(url=구성원.display_avatar.url)
-                embed.add_field(
-                    name="📊 분석 데이터",
-                    value=(
-                        f"메시지 **{len(collection.messages)}개** 수집 "
-                        f"({collection.scanned_channels}개 채널 탐색)"
-                    ),
-                    inline=False,
-                )
-                embed.add_field(name="🗣️ 말높임 / 호칭", value=profile.speech_level[:256], inline=True)
-                embed.add_field(name="✨ 분위기 / 텐션", value=profile.tone_and_vibe[:256], inline=True)
-
-                if profile.frequent_expressions:
-                    expr_preview = ", ".join(f"`{e}`" for e in profile.frequent_expressions[:8])
-                    embed.add_field(name="🏷️ 자주 쓰는 표현", value=expr_preview[:1024], inline=False)
-
-                footer_parts = ["이제 이 채널에서 말을 걸면 해당 말투로 대답해요! 종료하려면 /중단 을 입력하세요."]
-                if len(collection.messages) < 10:
-                    footer_parts.insert(0, "⚠️ 수집된 메시지가 적어 말투 재현 정확도가 다소 낮을 수 있어요.")
-                if replaced_prev:
-                    footer_parts.insert(0, "ℹ️ 기존에 진행 중이던 대화를 새 말투로 전환했습니다.")
-                embed.set_footer(text=" ".join(footer_parts))
-
                 await interaction.edit_original_response(content=None, embed=embed)
 
             except StyleEngineError as exc:
@@ -200,6 +415,155 @@ class StylePersonaBot(discord.Client):
                 )
             finally:
                 self.sessions.unmark_starting(channel_id)
+
+        @self.tree.command(
+            name="캡처학습",
+            description="채팅 캡처 이미지(디스코드·카카오톡 등)에서 구성원의 말투를 추출해 학습시킵니다.",
+        )
+        @app_commands.guild_only()
+        @app_commands.describe(
+            구성원="캡처 이미지 속 말투를 학습할 서버 구성원을 선택하세요.",
+            활동시기="이 캡처 대화가 있었던 시기 (예: 2024-03, 2023년, 2022 상반기, 전체)",
+            이미지1="채팅 캡처 이미지 (필수, PNG/JPG/WEBP/GIF)",
+            이미지2="(선택) 추가 채팅 캡처 이미지 2",
+            이미지3="(선택) 추가 채팅 캡처 이미지 3",
+            이미지4="(선택) 추가 채팅 캡처 이미지 4",
+            이미지5="(선택) 추가 채팅 캡처 이미지 5",
+            화자이름="(선택) 캡처 이미지에 표시된 이름/닉네임이 현재 디스코드 이름과 다를 때 입력",
+        )
+        async def learn_from_capture(
+            interaction: discord.Interaction,
+            구성원: discord.Member,
+            활동시기: str,
+            이미지1: discord.Attachment,
+            이미지2: Optional[discord.Attachment] = None,
+            이미지3: Optional[discord.Attachment] = None,
+            이미지4: Optional[discord.Attachment] = None,
+            이미지5: Optional[discord.Attachment] = None,
+            화자이름: Optional[str] = None,
+        ) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message(
+                    "이 명령어는 서버 채널에서만 사용할 수 있어요.",
+                    ephemeral=True,
+                )
+                return
+
+            if 구성원.bot:
+                await interaction.response.send_message(
+                    "봇의 말투는 학습할 수 없어요. 서버 구성원을 선택해 주세요!",
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                period = parse_activity_period(활동시기)
+            except PeriodParseError as exc:
+                await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+                return
+
+            attachments = [img for img in (이미지1, 이미지2, 이미지3, 이미지4, 이미지5) if img is not None]
+            await interaction.response.defer(thinking=True)
+
+            try:
+                await interaction.edit_original_response(
+                    content=(
+                        f"🖼️ **{구성원.display_name}**님의 `{period.label}` 채팅 캡처 "
+                        f"**{len(attachments)}장**을 분석하고 있어요..."
+                    )
+                )
+
+                saved_count, extracted_count, previews, notes = await self._ingest_screenshot_attachments(
+                    guild_id=interaction.guild.id,
+                    member=구성원,
+                    period=period,
+                    attachments=attachments,
+                    speaker_alias=화자이름,
+                    uploaded_by=interaction.user.display_name,
+                )
+
+                if extracted_count == 0:
+                    note_text = ("\n" + "\n".join(notes)) if notes else ""
+                    await interaction.edit_original_response(
+                        content=(
+                            f"😢 이미지에서 **{구성원.display_name}**님의 채팅 발화를 찾지 못했어요.{note_text}\n"
+                            "팁: 캡처 이미지에 표시된 이름이 현재 디스코드 닉네임과 다르다면 `화자이름` 옵션을 함께 입력해 보세요!"
+                        )
+                    )
+                    return
+
+                total_member_captures = self.cache.count_capture_messages(
+                    interaction.guild.id, 구성원.id
+                )
+
+                embed = discord.Embed(
+                    title=f"🖼️ {구성원.display_name} ({period.label}) 캡처 학습 완료!",
+                    description=(
+                        f"이미지 **{len(attachments)}장**에서 발화 **{extracted_count}개**를 읽었고, "
+                        f"중복 제외 **{saved_count}개**를 새로 저장했어요.\n"
+                        f"(현재 이 구성원의 누적 캡처 학습 발화: **{total_member_captures}개**)"
+                    ),
+                    color=discord.Color.teal(),
+                )
+                embed.set_thumbnail(url=구성원.display_avatar.url)
+
+                if previews:
+                    preview_text = "\n".join(f"• {p[:120]}" for p in previews)
+                    embed.add_field(name="📝 추출된 발화 미리보기", value=preview_text[:1024], inline=False)
+
+                if notes:
+                    embed.add_field(name="ℹ️ 분석 메모", value="\n".join(notes)[:1024], inline=False)
+
+                embed.set_footer(
+                    text=f"이제 /시작 구성원:@{구성원.display_name} 활동시기:{period.label} 을 실행하면 이 캡처 말투까지 함께 반영돼요!"
+                )
+                await interaction.edit_original_response(content=None, embed=embed)
+
+            except StyleEngineError as exc:
+                await interaction.edit_original_response(content=f"❌ {exc}")
+            except Exception as exc:
+                logger.exception("/캡처학습 처리 중 예기치 못한 오류 발생")
+                await interaction.edit_original_response(
+                    content=f"❌ 캡처 학습 중 오류가 발생했습니다: `{exc}`"
+                )
+
+        @self.tree.command(
+            name="인기목록",
+            description="이 서버에서 자주 요청되어 캐싱된 인기 구성원/활동시기 목록을 보여줍니다.",
+        )
+        @app_commands.guild_only()
+        async def popular_cache_list(interaction: discord.Interaction) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message(
+                    "서버 채널에서만 사용할 수 있는 명령어예요.",
+                    ephemeral=True,
+                )
+                return
+
+            entries = self.cache.get_popular_entries(interaction.guild.id, limit=10)
+            if not entries:
+                await interaction.response.send_message(
+                    "아직 캐싱된 말투 기록이 없어요. `/시작`으로 첫 말투 분석을 실행해 보세요!",
+                    ephemeral=True,
+                )
+                return
+
+            lines: List[str] = []
+            for rank, entry in enumerate(entries, start=1):
+                scope_tag = "전체채널" if entry.channel_scope_id == 0 else f"<#{entry.channel_scope_id}>"
+                capture_tag = f" + 캡처 {entry.capture_message_count}개" if entry.capture_message_count > 0 else ""
+                lines.append(
+                    f"**{rank}. {entry.member_name}** · `{entry.period_label}` ({scope_tag})\n"
+                    f"└ 요청 **{entry.hit_count}회** | 학습 데이터: 채팅 {entry.discord_message_count}개{capture_tag}"
+                )
+
+            embed = discord.Embed(
+                title="🔥 인기 말투 캐시 목록 (즉시 불러오기 가능)",
+                description="\n\n".join(lines),
+                color=discord.Color.orange(),
+            )
+            embed.set_footer(text="위 목록의 구성원/활동시기로 /시작 을 실행하면 대기 없이 바로 대화가 시작돼요!")
+            await interaction.response.send_message(embed=embed)
 
         @self.tree.command(
             name="중단",

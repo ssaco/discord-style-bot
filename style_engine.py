@@ -36,6 +36,46 @@ class StyleProfile:
     imitation_rules: List[str]
     few_shot_examples: List[str] = field(default_factory=list)
 
+    def to_dict(self) -> dict:
+        return {
+            "member_name": self.member_name,
+            "period_label": self.period_label,
+            "sample_count": self.sample_count,
+            "summary": self.summary,
+            "speech_level": self.speech_level,
+            "sentence_patterns": self.sentence_patterns,
+            "frequent_expressions": list(self.frequent_expressions),
+            "tone_and_vibe": self.tone_and_vibe,
+            "topics_of_era": self.topics_of_era,
+            "imitation_rules": list(self.imitation_rules),
+            "few_shot_examples": list(self.few_shot_examples),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "StyleProfile":
+        return cls(
+            member_name=str(data.get("member_name") or ""),
+            period_label=str(data.get("period_label") or ""),
+            sample_count=int(data.get("sample_count") or 0),
+            summary=str(data.get("summary") or ""),
+            speech_level=str(data.get("speech_level") or ""),
+            sentence_patterns=str(data.get("sentence_patterns") or ""),
+            frequent_expressions=[str(x) for x in (data.get("frequent_expressions") or [])],
+            tone_and_vibe=str(data.get("tone_and_vibe") or ""),
+            topics_of_era=str(data.get("topics_of_era") or ""),
+            imitation_rules=[str(x) for x in (data.get("imitation_rules") or [])],
+            few_shot_examples=[str(x) for x in (data.get("few_shot_examples") or [])],
+        )
+
+
+@dataclass(frozen=True)
+class ScreenshotExtractionResult:
+    """채팅 캡처 이미지에서 추출한 대상 구성원 발화 결과."""
+
+    detected_speaker: str
+    messages: List[str]
+    notes: str = ""
+
 
 @dataclass(frozen=True)
 class ChatTurn:
@@ -118,6 +158,77 @@ class GeminiStyleEngine:
     @property
     def model(self) -> str:
         return self._model
+
+    async def extract_messages_from_screenshot(
+        self,
+        *,
+        image_bytes: bytes,
+        mime_type: str,
+        target_names: Sequence[str],
+    ) -> ScreenshotExtractionResult:
+        """채팅 캡처 이미지(디스코드, 카카오톡 등)에서 대상 화자의 실제 채팅 발화만 추출한다."""
+        if not image_bytes:
+            raise StyleEngineError("이미지 데이터가 비어 있습니다.")
+
+        names = [n.strip() for n in target_names if n and n.strip()]
+        names_label = ", ".join(f"'{n}'" for n in dict.fromkeys(names)) or "'대상 구성원'"
+
+        prompt = f"""
+당신은 채팅 스크린샷(디스코드, 카카오톡, 슬랙, 문자, 인스타 DM 등)에서 특정 인물의 채팅 발화만 정확히 추출하는 OCR·대화 분석기입니다.
+
+추출 대상 화자 이름 후보: {names_label}
+
+규칙:
+1. 이미지 속 채팅 내용 중 위 대상 화자(또는 가장 일치하는 닉네임/프로필의 인물)가 직접 보낸 채팅 메시지만 시간순으로 모두 추출하세요.
+2. 다른 사람이 보낸 메시지, 날짜 구분선, 시간 표시(오후 3:21 등), 읽음 숫자('1'), UI 버튼, 상단바/하단 입력창 텍스트는 절대 포함하지 마세요.
+3. 말투 학습용이므로 원문의 맞춤법, 띄어쓰기, 오타, 초성(ㅋㅋ, ㅎㅎ, ㅇㅇ 등), 줄임말, 물결(~), 이모지를 절대 교정하거나 바꾸지 말고 보이는 그대로 적으세요.
+4. 만약 이미지에 이름 후보와 정확히 일치하는 화자가 없지만, 단 한 명의 발화만 크롭된 채팅 캡처라면 그 사람의 발화를 추출하고 notes에 설명을 남기세요.
+5. 채팅 이미지가 아니거나 대상 화자의 발화를 찾을 수 없으면 messages를 빈 배열([])로 반환하세요.
+
+반드시 아래 JSON 형식으로만 응답하세요:
+{{
+  "detected_speaker": "이미지에서 식별한 화자 이름 (없으면 빈 문자열)",
+  "messages": ["발화1", "발화2"],
+  "notes": "간단한 참고 메모 (한국어 1줄)"
+}}
+""".strip()
+
+        try:
+            response = await self._client.aio.models.generate_content(
+                model=self._model,
+                contents=[
+                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                    types.Part.from_text(text=prompt),
+                ],
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw_text = (response.text or "").strip()
+            if not raw_text:
+                raise StyleEngineError("Gemini Vision이 캡처 이미지 분석 결과를 반환하지 않았습니다.")
+        except StyleEngineError:
+            raise
+        except Exception as exc:
+            logger.exception("채팅 캡처 이미지 분석 중 오류 발생")
+            raise StyleEngineError(f"캡처 이미지 분석 중 Gemini API 오류가 발생했습니다: {exc}") from exc
+
+        try:
+            data = _extract_json_block(raw_text)
+            extracted = [
+                str(msg).strip()
+                for msg in (data.get("messages") or [])
+                if str(msg).strip()
+            ]
+            return ScreenshotExtractionResult(
+                detected_speaker=str(data.get("detected_speaker") or "").strip(),
+                messages=extracted,
+                notes=str(data.get("notes") or "").strip(),
+            )
+        except Exception as exc:
+            logger.warning("캡처 추출 JSON 파싱 실패: %s", exc)
+            raise StyleEngineError("캡처 이미지에서 채팅 문구를 구조화해 읽지 못했습니다.") from exc
 
     async def analyze_style(
         self,

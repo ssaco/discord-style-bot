@@ -19,6 +19,14 @@ class ActivityPeriod:
     label: str
     start_utc: Optional[datetime]
     end_utc: Optional[datetime]
+    cache_key: str = ""
+    is_open_ended: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.cache_key:
+            start_key = self.start_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if self.start_utc else "START"
+            end_key = self.end_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if self.end_utc else "END"
+            object.__setattr__(self, "cache_key", f"RANGE:{start_key}..{end_key}")
 
     @property
     def after_utc(self) -> Optional[datetime]:
@@ -31,6 +39,30 @@ class ActivityPeriod:
     def before_utc(self) -> Optional[datetime]:
         """discord.py channel.history(before=...)에 넘길 종료 경계."""
         return self.end_utc
+
+    def is_fixed_past(self, now_utc: Optional[datetime] = None) -> bool:
+        """종료 시점이 이미 과거로 확정된 고정 기간인지 여부 (장기 캐싱 대상)."""
+        if self.is_open_ended or self.end_utc is None:
+            return False
+        ref = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        return self.end_utc <= ref
+
+    def overlaps(
+        self,
+        other_start_utc: Optional[datetime],
+        other_end_utc: Optional[datetime],
+    ) -> bool:
+        """다른 UTC 시간 구간([start, end))과 겹치는지 판별한다."""
+        # 한쪽이 끝없는 전체 기간이면 항상 겹침
+        if self.start_utc is None and self.end_utc is None:
+            return True
+        if other_start_utc is None and other_end_utc is None:
+            return True
+        if self.end_utc is not None and other_start_utc is not None and self.end_utc <= other_start_utc:
+            return False
+        if other_end_utc is not None and self.start_utc is not None and other_end_utc <= self.start_utc:
+            return False
+        return True
 
 
 class PeriodParseError(ValueError):
@@ -152,6 +184,8 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
             label="전체 기간",
             start_utc=None,
             end_utc=None,
+            cache_key="ALL",
+            is_open_ended=True,
         )
 
     # 최근 N일 / N주 / N개월 / N달 / N년
@@ -165,21 +199,27 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
         if unit == "일":
             start_kst = now - timedelta(days=amount)
             label = f"최근 {amount}일"
+            unit_key = "D"
         elif unit in {"주", "주일"}:
             start_kst = now - timedelta(weeks=amount)
             label = f"최근 {amount}주"
+            unit_key = "W"
         elif unit in {"개월", "달"}:
             start_kst = _subtract_months(now, amount)
             label = f"최근 {amount}개월"
+            unit_key = "M"
         else:
             start_kst = _subtract_months(now, amount * 12)
             label = f"최근 {amount}년"
+            unit_key = "Y"
 
         return ActivityPeriod(
             raw_input=raw_input,
             label=label,
             start_utc=start_kst.astimezone(timezone.utc),
             end_utc=now.astimezone(timezone.utc),
+            cache_key=f"RECENT:{amount}{unit_key}",
+            is_open_ended=True,
         )
 
     # 범위 구분자 (~ 또는 공백 포함 - 또는 "부터 ... 까지")
@@ -205,6 +245,8 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
                 label="전체 기간",
                 start_utc=None,
                 end_utc=None,
+                cache_key="ALL",
+                is_open_ended=True,
             )
 
         if left_raw:
@@ -213,7 +255,8 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
             start_kst = None
             left_label = "처음"
 
-        if right_raw.lower() in open_end_words:
+        is_open_end = right_raw.lower() in open_end_words
+        if is_open_end:
             end_kst = now
             right_label = "현재"
         else:
@@ -224,11 +267,21 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
                 f"시작 시기가 종료 시기보다 늦습니다: `{left_label} ~ {right_label}`"
             )
 
+        start_utc = start_kst.astimezone(timezone.utc) if start_kst else None
+        end_utc = end_kst.astimezone(timezone.utc) if end_kst else None
+        if is_open_end:
+            start_part = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if start_utc else "START"
+            cache_key = f"OPEN:{start_part}..NOW"
+        else:
+            cache_key = ""
+
         return ActivityPeriod(
             raw_input=raw_input,
             label=f"{left_label} ~ {right_label}",
-            start_utc=start_kst.astimezone(timezone.utc) if start_kst else None,
-            end_utc=end_kst.astimezone(timezone.utc) if end_kst else None,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            cache_key=cache_key,
+            is_open_ended=is_open_end,
         )
 
     # 단일 기간
