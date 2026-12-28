@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence, Tuple
+import time
+from datetime import timedelta, timezone
+from typing import List, Optional, Sequence, Tuple, Union
 
 import discord
 from discord import app_commands
 
 from cache_store import StyleCacheStore
-from collector import CollectedMessage, clean_message_content, collect_member_messages
+from collector import (
+    CollectedMessage,
+    clean_message_content,
+    collect_gallery_images,
+    collect_member_messages,
+    is_gallery_channel_name,
+    resolve_image_mime,
+)
 from config import BotConfig, load_config
-from period_parser import ActivityPeriod, PeriodParseError, parse_activity_period
+from period_parser import ActivityPeriod, KST, PeriodParseError, parse_activity_period
 from session_manager import SessionManager
 from style_engine import GeminiStyleEngine, StyleEngineError
 
@@ -22,25 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("style-bot")
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10MB
-EXT_MIME_MAP = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
-
-
-def _resolve_image_mime(attachment: discord.Attachment) -> Optional[str]:
-    """첨부파일이 지원되는 이미지 형식인지 확인하고 MIME 타입을 반환한다."""
-    ct = (attachment.content_type or "").split(";")[0].strip().lower()
-    if ct in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
-        return ct
-    filename = (attachment.filename or "").lower()
-    for ext, mime in EXT_MIME_MAP.items():
-        if filename.endswith(ext):
-            return mime
-    return None
+_resolve_image_mime = resolve_image_mime
 
 
 class StylePersonaBot(discord.Client):
@@ -86,7 +77,7 @@ class StylePersonaBot(discord.Client):
         await self.change_presence(
             activity=discord.Activity(
                 type=discord.ActivityType.listening,
-                name="/시작 · /캡처학습 · /인기목록",
+                name="/시작 · /갤러리학습 · /인기목록",
             )
         )
 
@@ -110,6 +101,12 @@ class StylePersonaBot(discord.Client):
             if candidate and candidate.strip():
                 target_names.append(candidate.strip())
 
+        server_lore = self.cache.get_lore_texts(
+            guild_id=guild_id,
+            target_member_id=member.id,
+            extra_file_path=self.config.lore_file_path,
+        )
+
         total_saved = 0
         total_extracted = 0
         preview_samples: List[str] = []
@@ -131,6 +128,8 @@ class StylePersonaBot(discord.Client):
                 image_bytes=image_bytes,
                 mime_type=mime_type,
                 target_names=target_names,
+                server_lore=server_lore,
+                strict_speaker_match=False,
             )
 
             total_extracted += len(result.messages)
@@ -151,6 +150,135 @@ class StylePersonaBot(discord.Client):
                 notes.append(f"`{attachment.filename}`: {result.notes}")
 
         return total_saved, total_extracted, preview_samples, notes
+
+    async def _scan_gallery_channels_for_member(
+        self,
+        *,
+        guild: discord.Guild,
+        member: discord.Member,
+        period: ActivityPeriod,
+        target_channel: Optional[Union[discord.TextChannel, discord.ForumChannel]] = None,
+        speaker_alias: Optional[str] = None,
+        max_images: int = 15,
+        progress_callback=None,
+    ) -> Tuple[List[str], int, int, int, int, List[str]]:
+        """박제·상태메시지 갤러리 채널의 미스캔 캡처 이미지를 자동 분석해 저장한다.
+
+        Returns:
+            (탐색 채널명 목록, 새로 스캔한 이미지 수, 이미 스캔 건너뛴 이미지 수,
+             새로 저장된 발화 수, 추출 총 발화 수, 미리보기 샘플)
+        """
+        already_scanned = self.cache.get_scanned_attachment_ids(guild.id, member.id)
+        gallery = await collect_gallery_images(
+            guild,
+            period,
+            keywords=self.config.gallery_channel_keywords,
+            target_channel=target_channel,
+            skip_attachment_ids=already_scanned,
+            max_images=max_images,
+        )
+
+        if not gallery.images:
+            return (
+                gallery.matched_channel_names,
+                0,
+                gallery.skipped_already_scanned,
+                0,
+                0,
+                [],
+            )
+
+        target_names: List[str] = []
+        for candidate in (speaker_alias, member.display_name, member.global_name, member.name):
+            if candidate and candidate.strip():
+                target_names.append(candidate.strip())
+
+        server_lore = self.cache.get_lore_texts(
+            guild_id=guild.id,
+            target_member_id=member.id,
+            extra_file_path=self.config.lore_file_path,
+        )
+
+        scanned_now = 0
+        total_saved = 0
+        total_extracted = 0
+        previews: List[str] = []
+        last_notify = 0.0
+        channels_preview = ", ".join(f"`#{name}`" for name in gallery.matched_channel_names[:4])
+
+        for idx, item in enumerate(gallery.images, start=1):
+            now_ts = time.monotonic()
+            if progress_callback and (idx == 1 or idx == len(gallery.images) or (now_ts - last_notify) >= 2.5):
+                last_notify = now_ts
+                await progress_callback(
+                    f"🖼️ {channels_preview} 캡처본에서 **{member.display_name}**님 발화 자동 학습 중... "
+                    f"({idx}/{len(gallery.images)}장 분석, 현재 {total_extracted}개 추출)"
+                )
+
+            try:
+                image_bytes = await item.attachment.read()
+                result = await self.engine.extract_messages_from_screenshot(
+                    image_bytes=image_bytes,
+                    mime_type=item.mime_type,
+                    target_names=target_names,
+                    server_lore=server_lore,
+                    context_hint=item.context_hint,
+                    strict_speaker_match=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "갤러리 이미지(%s / %s) 분석 건너뜀: %s",
+                    item.channel_name,
+                    item.attachment.filename,
+                    exc,
+                )
+                continue
+
+            scanned_now += 1
+            extracted_cnt = len(result.messages)
+            total_extracted += extracted_cnt
+
+            if result.messages:
+                # 게시 날짜(KST) 기준 하루 범위로 저장해 연도/월/전체 기간 요청 시 자동 포함되도록 처리
+                kst_dt = item.created_at_utc.astimezone(KST)
+                day_start_kst = kst_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+                day_end_kst = day_start_kst + timedelta(days=1)
+                date_label = day_start_kst.strftime("%Y-%m-%d")
+                item_period = ActivityPeriod(
+                    raw_input=date_label,
+                    label=f"갤러리:{item.channel_name}({date_label})",
+                    start_utc=day_start_kst.astimezone(timezone.utc),
+                    end_utc=day_end_kst.astimezone(timezone.utc),
+                )
+                saved = self.cache.save_capture_messages(
+                    guild_id=guild.id,
+                    member_id=member.id,
+                    period=item_period,
+                    utterances=result.messages,
+                    source_filename=f"{item.channel_name}/{item.attachment.filename}",
+                    uploaded_by="자동갤러리학습",
+                )
+                total_saved += saved
+                for msg in result.messages:
+                    if len(previews) < 5:
+                        previews.append(msg)
+
+            self.cache.mark_gallery_image_scanned(
+                guild_id=guild.id,
+                member_id=member.id,
+                attachment_id=item.attachment.id,
+                channel_name=item.channel_name,
+                extracted_count=extracted_cnt,
+            )
+
+        return (
+            gallery.matched_channel_names,
+            scanned_now,
+            gallery.skipped_already_scanned,
+            total_saved,
+            total_extracted,
+            previews,
+        )
 
     def _build_start_embed(
         self,
@@ -336,7 +464,22 @@ class StylePersonaBot(discord.Client):
                     progress_callback=update_status,
                 )
 
-                # 4. 저장된 캡처 이미지 발화 병합
+                # 3-2. 박제·상태메시지 갤러리 채널의 미스캔 캡처 이미지 자동 학습
+                should_scan_gallery = self.config.max_gallery_images_per_start > 0 and (
+                    채널 is None or is_gallery_channel_name(채널.name, self.config.gallery_channel_keywords)
+                )
+                if should_scan_gallery:
+                    await self._scan_gallery_channels_for_member(
+                        guild=interaction.guild,
+                        member=구성원,
+                        period=period,
+                        target_channel=채널,
+                        speaker_alias=화자이름,
+                        max_images=self.config.max_gallery_images_per_start,
+                        progress_callback=update_status,
+                    )
+
+                # 4. 저장된 캡처 이미지(수동 + 박제/갤러리 자동 학습) 발화 병합
                 capture_messages = self.cache.get_capture_messages(
                     guild_id=interaction.guild.id,
                     member_id=구성원.id,
@@ -527,6 +670,131 @@ class StylePersonaBot(discord.Client):
                 logger.exception("/캡처학습 처리 중 예기치 못한 오류 발생")
                 await interaction.edit_original_response(
                     content=f"❌ 캡처 학습 중 오류가 발생했습니다: `{exc}`"
+                )
+
+        @self.tree.command(
+            name="갤러리학습",
+            description="박제·상태메시지 갤러리 등 채널의 캡처 이미지들을 자동으로 읽어 말투를 학습합니다.",
+        )
+        @app_commands.guild_only()
+        @app_commands.describe(
+            구성원="박제/갤러리 캡처본에서 말투를 학습할 서버 구성원을 선택하세요.",
+            활동시기="(선택) 탐색할 기간 (기본값: 전체)",
+            채널="(선택) 특정 텍스트/포럼 채널만 지정할 때 선택하세요. 비우면 박제·상태메시지·갤러리 채널을 자동 탐지합니다.",
+            화자이름="(선택) 캡처 이미지 속 닉네임/실명이 디스코드 이름과 다를 때 추가 힌트로 입력",
+            최대이미지수="(선택) 이번에 새로 분석할 최대 이미지 장수 (기본 30장, 최대 80장)",
+        )
+        async def learn_from_gallery(
+            interaction: discord.Interaction,
+            구성원: discord.Member,
+            활동시기: str = "전체",
+            채널: Optional[Union[discord.TextChannel, discord.ForumChannel]] = None,
+            화자이름: Optional[str] = None,
+            최대이미지수: Optional[app_commands.Range[int, 1, 80]] = None,
+        ) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message(
+                    "이 명령어는 서버 채널에서만 사용할 수 있어요.",
+                    ephemeral=True,
+                )
+                return
+
+            if 구성원.bot:
+                await interaction.response.send_message(
+                    "봇의 말투는 학습할 수 없어요. 서버 구성원을 선택해 주세요!",
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                period = parse_activity_period(활동시기)
+            except PeriodParseError as exc:
+                await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+                return
+
+            limit_images = 최대이미지수 or self.config.max_gallery_images_per_command
+            await interaction.response.defer(thinking=True)
+
+            try:
+                async def update_status(text: str) -> None:
+                    try:
+                        await interaction.edit_original_response(content=text)
+                    except discord.HTTPException:
+                        pass
+
+                await update_status(
+                    f"🔎 박제·상태메시지 갤러리 채널에서 **{구성원.display_name}**님 관련 캡처본을 찾고 있어요..."
+                )
+
+                (
+                    matched_channels,
+                    scanned_now,
+                    skipped_scanned,
+                    saved_count,
+                    extracted_count,
+                    previews,
+                ) = await self._scan_gallery_channels_for_member(
+                    guild=interaction.guild,
+                    member=구성원,
+                    period=period,
+                    target_channel=채널,
+                    speaker_alias=화자이름,
+                    max_images=limit_images,
+                    progress_callback=update_status,
+                )
+
+                if not matched_channels:
+                    kw_list = ", ".join(self.config.gallery_channel_keywords[:6])
+                    await interaction.edit_original_response(
+                        content=(
+                            f"😢 자동으로 탐지된 박제/갤러리 채널이 없어요. (탐지 키워드: `{kw_list}` 등)\n"
+                            "명령어의 `채널` 옵션에서 캡처본이 올라와 있는 채널을 직접 선택해 실행해 보세요!"
+                        )
+                    )
+                    return
+
+                total_member_captures = self.cache.count_capture_messages(
+                    interaction.guild.id, 구성원.id
+                )
+                channels_str = ", ".join(f"`#{name}`" for name in matched_channels[:8])
+
+                if scanned_now == 0:
+                    await interaction.edit_original_response(
+                        content=(
+                            f"✅ {channels_str} 채널의 `{period.label}` 캡처 이미지들은 **이미 모두 학습 완료**된 상태예요!\n"
+                            f"- 건너뛴 기존 스캔 이미지: **{skipped_scanned}장**\n"
+                            f"- 현재 **{구성원.display_name}**님의 누적 캡처 학습 발화: **{total_member_captures}개**"
+                        )
+                    )
+                    return
+
+                embed = discord.Embed(
+                    title=f"📸 {구성원.display_name} ({period.label}) 갤러리 자동 학습 완료!",
+                    description=(
+                        f"대상 채널: {channels_str}\n"
+                        f"- 새로 분석한 이미지: **{scanned_now}장** (이미 스캔 건너뜀: {skipped_scanned}장)\n"
+                        f"- 추출된 발화/상태메시지: **{extracted_count}개** (중복 제외 **{saved_count}개** 신규 저장)\n"
+                        f"- 누적 캡처 학습 발화: **{total_member_captures}개**"
+                    ),
+                    color=discord.Color.teal(),
+                )
+                embed.set_thumbnail(url=구성원.display_avatar.url)
+
+                if previews:
+                    preview_text = "\n".join(f"• {p[:120]}" for p in previews)
+                    embed.add_field(name="📝 추출된 발화·상메 미리보기", value=preview_text[:1024], inline=False)
+
+                embed.set_footer(
+                    text="이미지가 더 남아 있다면 /갤러리학습 을 한 번 더 실행하면 이어서 스캔해요! 반영은 /시작 새로분석:True 로 바로 확인하세요."
+                )
+                await interaction.edit_original_response(content=None, embed=embed)
+
+            except StyleEngineError as exc:
+                await interaction.edit_original_response(content=f"❌ {exc}")
+            except Exception as exc:
+                logger.exception("/갤러리학습 처리 중 예기치 못한 오류 발생")
+                await interaction.edit_original_response(
+                    content=f"❌ 갤러리 자동 학습 중 오류가 발생했습니다: `{exc}`"
                 )
 
         @self.tree.command(

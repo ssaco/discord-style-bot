@@ -10,10 +10,10 @@ from types import SimpleNamespace
 
 from bot import _resolve_image_mime
 from cache_store import StyleCacheStore
-from collector import CollectedMessage, clean_message_content
+from collector import CollectedMessage, clean_message_content, is_gallery_channel_name
 from period_parser import KST, PeriodParseError, parse_activity_period
 from session_manager import SessionManager
-from config import BotConfig
+from config import BotConfig, DEFAULT_GALLERY_KEYWORDS
 from style_engine import (
     GeminiStyleEngine,
     StyleProfile,
@@ -158,6 +158,15 @@ class TestCollectorAndImageMime(unittest.TestCase):
         self.assertIsNone(
             _resolve_image_mime(SimpleNamespace(content_type="application/pdf", filename="doc.pdf"))
         )
+
+    def test_gallery_channel_name_detection(self) -> None:
+        self.assertTrue(is_gallery_channel_name("박제", DEFAULT_GALLERY_KEYWORDS))
+        self.assertTrue(is_gallery_channel_name("📸-박제실", DEFAULT_GALLERY_KEYWORDS))
+        self.assertTrue(is_gallery_channel_name("상태메시지-갤러리", DEFAULT_GALLERY_KEYWORDS))
+        self.assertTrue(is_gallery_channel_name("상태메시지 갤러리", DEFAULT_GALLERY_KEYWORDS))
+        self.assertTrue(is_gallery_channel_name("상메_어록", DEFAULT_GALLERY_KEYWORDS))
+        self.assertFalse(is_gallery_channel_name("일반채팅", DEFAULT_GALLERY_KEYWORDS))
+        self.assertFalse(is_gallery_channel_name("공지사항", DEFAULT_GALLERY_KEYWORDS))
 
 
 class TestCacheStoreAndCaptureMessages(unittest.TestCase):
@@ -310,6 +319,27 @@ class TestCacheStoreAndCaptureMessages(unittest.TestCase):
 
         self.assertTrue(self.store.delete_lore(1, lid))
         self.assertEqual(len(self.store.list_lore(1)), 0)
+
+    def test_scanned_gallery_attachment_tracking(self) -> None:
+        self.assertEqual(self.store.get_scanned_attachment_ids(1, 10), set())
+        self.store.mark_gallery_image_scanned(
+            guild_id=1,
+            member_id=10,
+            attachment_id=999001,
+            channel_name="박제",
+            extracted_count=3,
+            now_utc=self.now_utc,
+        )
+        self.store.mark_gallery_image_scanned(
+            guild_id=1,
+            member_id=10,
+            attachment_id=999002,
+            channel_name="상태메시지-갤러리",
+            extracted_count=0,
+            now_utc=self.now_utc,
+        )
+        self.assertEqual(self.store.get_scanned_attachment_ids(1, 10), {999001, 999002})
+        self.assertEqual(self.store.get_scanned_attachment_ids(1, 20), set())
 
 
 class TestSessionAndStyleHelpers(unittest.TestCase):

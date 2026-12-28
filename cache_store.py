@@ -127,6 +127,19 @@ class StyleCacheStore:
 
                 CREATE INDEX IF NOT EXISTS idx_lore_guild
                 ON server_lore (guild_id, id);
+
+                CREATE TABLE IF NOT EXISTS scanned_gallery_images (
+                    guild_id INTEGER NOT NULL,
+                    member_id INTEGER NOT NULL,
+                    attachment_id INTEGER NOT NULL,
+                    channel_name TEXT NOT NULL,
+                    extracted_count INTEGER NOT NULL DEFAULT 0,
+                    scanned_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, member_id, attachment_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_scanned_gallery_member
+                ON scanned_gallery_images (guild_id, member_id);
                 """
             )
 
@@ -440,6 +453,51 @@ class StyleCacheStore:
                 (guild_id, member_id),
             ).fetchone()
             return int(row["cnt"]) if row else 0
+
+    def get_scanned_attachment_ids(self, guild_id: int, member_id: int) -> set[int]:
+        """특정 구성원 기준으로 이미 분석 완료한 갤러리/박제 첨부파일 ID 집합을 반환한다."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT attachment_id FROM scanned_gallery_images
+                WHERE guild_id = ? AND member_id = ?
+                """,
+                (guild_id, member_id),
+            ).fetchall()
+            return {int(r["attachment_id"]) for r in rows}
+
+    def mark_gallery_image_scanned(
+        self,
+        *,
+        guild_id: int,
+        member_id: int,
+        attachment_id: int,
+        channel_name: str,
+        extracted_count: int = 0,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        """갤러리/박제 이미지를 해당 구성원 기준으로 분석 완료 처리한다(중복 스캔 방지)."""
+        now = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scanned_gallery_images (
+                    guild_id, member_id, attachment_id, channel_name, extracted_count, scanned_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (guild_id, member_id, attachment_id)
+                DO UPDATE SET
+                    extracted_count = excluded.extracted_count,
+                    scanned_at = excluded.scanned_at
+                """,
+                (
+                    guild_id,
+                    member_id,
+                    attachment_id,
+                    channel_name,
+                    extracted_count,
+                    _dt_to_iso(now),
+                ),
+            )
 
     def add_lore(
         self,

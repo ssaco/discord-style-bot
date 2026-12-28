@@ -6,8 +6,8 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import discord
 
@@ -21,6 +21,62 @@ CHANNEL_MENTION_RE = re.compile(r"<#(\d+)>")
 ROLE_MENTION_RE = re.compile(r"<@&(\d+)>")
 USER_MENTION_RE = re.compile(r"<@!?(\d+)>")
 WHITESPACE_RE = re.compile(r"[ \t]+")
+CHANNEL_NAME_NORM_RE = re.compile(r"[\s\-_]+")
+
+MAX_GALLERY_IMAGE_BYTES = 10 * 1024 * 1024
+SUPPORTED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+IMAGE_EXT_MIME_MAP = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def resolve_image_mime(attachment: discord.Attachment) -> Optional[str]:
+    """첨부파일이 지원되는 이미지 형식인지 확인하고 MIME 타입을 반환한다."""
+    ct = (attachment.content_type or "").split(";")[0].strip().lower()
+    if ct in SUPPORTED_IMAGE_MIMES:
+        return ct
+    filename = (attachment.filename or "").lower()
+    for ext, mime in IMAGE_EXT_MIME_MAP.items():
+        if filename.endswith(ext):
+            return mime
+    return None
+
+
+def is_gallery_channel_name(channel_name: str, keywords: Sequence[str]) -> bool:
+    """채널 이름이 박제·상태메시지 갤러리 등 캡처 아카이브 채널인지 판별한다."""
+    normalized = CHANNEL_NAME_NORM_RE.sub("", (channel_name or "").lower())
+    if not normalized:
+        return False
+    for kw in keywords:
+        norm_kw = CHANNEL_NAME_NORM_RE.sub("", (kw or "").lower())
+        if norm_kw and norm_kw in normalized:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class GalleryImageCandidate:
+    """박제/상태메시지 갤러리 채널에서 발견한 이미지 첨부파일 후보."""
+
+    attachment: discord.Attachment
+    mime_type: str
+    channel_name: str
+    message_id: int
+    created_at_utc: datetime
+    context_hint: str = ""
+
+
+@dataclass(frozen=True)
+class GalleryImageCollection:
+    """갤러리 채널 이미지 탐색 결과."""
+
+    images: List[GalleryImageCandidate]
+    matched_channel_names: List[str]
+    skipped_already_scanned: int
 
 
 @dataclass(frozen=True)
@@ -293,4 +349,154 @@ async def collect_member_messages(
         scanned_channels=scanned_channels,
         skipped_channels=skipped_channels,
         total_messages_scanned=total_scanned,
+    )
+
+
+async def collect_gallery_images(
+    guild: discord.Guild,
+    period: ActivityPeriod,
+    *,
+    keywords: Sequence[str],
+    target_channel: Optional[Union[discord.TextChannel, discord.ForumChannel, discord.Thread]] = None,
+    skip_attachment_ids: Optional[Set[int]] = None,
+    max_images: int = 30,
+    max_scan_per_channel: int = 400,
+) -> GalleryImageCollection:
+    """박제·상태메시지 갤러리 등 캡처 채널(텍스트/포럼/스레드 포함)에서 미스캔 이미지를 수집한다."""
+    me = guild.me
+    if me is None or max_images <= 0:
+        return GalleryImageCollection(images=[], matched_channel_names=[], skipped_already_scanned=0)
+
+    skip_ids = skip_attachment_ids or set()
+    matched_text_channels: List[discord.TextChannel] = []
+    matched_forums: List[discord.ForumChannel] = []
+    matched_threads: List[discord.Thread] = []
+
+    if target_channel is not None:
+        if isinstance(target_channel, discord.ForumChannel):
+            matched_forums.append(target_channel)
+        elif isinstance(target_channel, discord.Thread):
+            matched_threads.append(target_channel)
+        elif isinstance(target_channel, discord.TextChannel):
+            matched_text_channels.append(target_channel)
+    else:
+        for ch in guild.text_channels:
+            if is_gallery_channel_name(ch.name, keywords):
+                perms = ch.permissions_for(me)
+                if perms.view_channel and perms.read_message_history:
+                    matched_text_channels.append(ch)
+        for forum in getattr(guild, "forums", []):
+            if is_gallery_channel_name(forum.name, keywords):
+                perms = forum.permissions_for(me)
+                if perms.view_channel and perms.read_message_history:
+                    matched_forums.append(forum)
+
+    matched_names: List[str] = [
+        *[ch.name for ch in matched_text_channels],
+        *[f.name for f in matched_forums],
+        *[t.name for t in matched_threads],
+    ]
+    if not matched_names:
+        return GalleryImageCollection(images=[], matched_channel_names=[], skipped_already_scanned=0)
+
+    candidates: List[GalleryImageCandidate] = []
+    skipped_scanned = 0
+    seen_attachment_ids: Set[int] = set()
+
+    async def scan_history_source(
+        source: Union[discord.TextChannel, discord.Thread],
+        display_channel_name: str,
+        thread_title: str = "",
+        scan_limit: int = max_scan_per_channel,
+    ) -> None:
+        nonlocal skipped_scanned
+        if len(candidates) >= max_images:
+            return
+        try:
+            async for msg in source.history(
+                limit=scan_limit,
+                after=period.after_utc,
+                before=period.before_utc,
+                oldest_first=False,
+            ):
+                if not msg.attachments:
+                    continue
+                caption = (msg.content or "").strip().replace("\n", " ")[:120]
+                hint_parts = []
+                if thread_title:
+                    hint_parts.append(f"게시글 제목: {thread_title}")
+                if caption:
+                    hint_parts.append(f"함께 적힌 글: {caption}")
+                context_hint = " / ".join(hint_parts)
+
+                for att in msg.attachments:
+                    if att.id in seen_attachment_ids:
+                        continue
+                    seen_attachment_ids.add(att.id)
+
+                    mime = resolve_image_mime(att)
+                    if mime is None or att.size > MAX_GALLERY_IMAGE_BYTES:
+                        continue
+                    if att.id in skip_ids:
+                        skipped_scanned += 1
+                        continue
+
+                    candidates.append(
+                        GalleryImageCandidate(
+                            attachment=att,
+                            mime_type=mime,
+                            channel_name=display_channel_name,
+                            message_id=msg.id,
+                            created_at_utc=msg.created_at.astimezone(timezone.utc),
+                            context_hint=context_hint,
+                        )
+                    )
+                    if len(candidates) >= max_images:
+                        return
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.warning("갤러리 채널 #%s 이미지 탐색 중 오류: %s", display_channel_name, exc)
+
+    # 1. 텍스트 채널 + 하위 스레드 탐색
+    for ch in matched_text_channels:
+        if len(candidates) >= max_images:
+            break
+        await scan_history_source(ch, ch.name)
+        for th in list(ch.threads):
+            if len(candidates) >= max_images:
+                break
+            await scan_history_source(th, f"{ch.name}/{th.name}", thread_title=th.name, scan_limit=100)
+
+    # 2. 포럼 / 갤러리 채널 (활성 스레드 + 보관된 스레드 탐색)
+    for forum in matched_forums:
+        if len(candidates) >= max_images:
+            break
+        seen_thread_ids: Set[int] = set()
+        for th in list(forum.threads):
+            if len(candidates) >= max_images:
+                break
+            seen_thread_ids.add(th.id)
+            await scan_history_source(th, forum.name, thread_title=th.name, scan_limit=80)
+
+        if len(candidates) < max_images:
+            try:
+                async for th in forum.archived_threads(limit=100):
+                    if len(candidates) >= max_images:
+                        break
+                    if th.id in seen_thread_ids:
+                        continue
+                    seen_thread_ids.add(th.id)
+                    await scan_history_source(th, forum.name, thread_title=th.name, scan_limit=80)
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                logger.warning("포럼 #%s 보관 스레드 탐색 중 오류: %s", forum.name, exc)
+
+    # 3. 직접 지정된 스레드
+    for th in matched_threads:
+        if len(candidates) >= max_images:
+            break
+        await scan_history_source(th, th.name, thread_title=th.name)
+
+    return GalleryImageCollection(
+        images=candidates,
+        matched_channel_names=matched_names,
+        skipped_already_scanned=skipped_scanned,
     )

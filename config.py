@@ -30,6 +30,27 @@ def _parse_optional_int(name: str) -> Optional[int]:
         return None
 
 
+def _parse_csv(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    items = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return items or default
+
+
+DEFAULT_GALLERY_KEYWORDS = (
+    "박제",
+    "상태메시지",
+    "상메",
+    "갤러리",
+    "캡처",
+    "캡쳐",
+    "어록",
+    "명언",
+    "스크린샷",
+)
+
+
 @dataclass(frozen=True)
 class BotConfig:
     discord_token: str
@@ -44,6 +65,9 @@ class BotConfig:
     cache_db_path: str = "data/bot_cache.db"
     lore_file_path: str = "data/lore.txt"
     open_period_cache_ttl_hours: int = 24
+    gallery_channel_keywords: tuple[str, ...] = DEFAULT_GALLERY_KEYWORDS
+    max_gallery_images_per_start: int = 15
+    max_gallery_images_per_command: int = 30
 
 
 def load_config() -> BotConfig:
@@ -80,4 +104,7 @@ def load_config() -> BotConfig:
         cache_db_path=os.getenv("CACHE_DB_PATH", "data/bot_cache.db").strip() or "data/bot_cache.db",
         lore_file_path=os.getenv("LORE_FILE_PATH", "data/lore.txt").strip() or "data/lore.txt",
         open_period_cache_ttl_hours=_parse_int("OPEN_PERIOD_CACHE_TTL_HOURS", 24, minimum=1),
+        gallery_channel_keywords=_parse_csv("GALLERY_CHANNEL_KEYWORDS", DEFAULT_GALLERY_KEYWORDS),
+        max_gallery_images_per_start=_parse_int("MAX_GALLERY_IMAGES_PER_START", 15, minimum=0),
+        max_gallery_images_per_command=_parse_int("MAX_GALLERY_IMAGES_PER_COMMAND", 30, minimum=1),
     )
