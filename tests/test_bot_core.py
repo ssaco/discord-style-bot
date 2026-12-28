@@ -455,6 +455,50 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
         self.assertEqual(reply, "오늘 저녁에 치킨 먹으러 가자ㅋㅋ")
         self.assertFalse(contains_disallowed_sensitive_terms(reply))
 
+        # 채팅 학습 데이터에 원래 있던 단어는 허용되고, 없던 외부 단어만 차단되는지 확인
+        self.assertFalse(
+            contains_disallowed_sensitive_terms("오늘 야동 얘기 웃겼음", learned_corpus=["어제 야동 드립 쳤음"])
+        )
+        self.assertTrue(
+            contains_disallowed_sensitive_terms("통구이 드립", learned_corpus=["오늘 밥 뭐먹지ㅋㅋ"])
+        )
+
+    def test_empty_response_auto_recovery_never_errors(self) -> None:
+        import asyncio
+
+        engine = GeminiStyleEngine(
+            api_key="dummy-key-for-unit-test",
+            model="gemini-3.5-flash-lite",
+            retry_delays=(0.0,),
+        )
+        calls = {"count": 0}
+
+        async def fake_generate_content(*, model, contents, config):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return SimpleNamespace(text="", candidates=[])
+            return SimpleNamespace(text="아 그 이름 갑자기 왜 꺼내냐ㅋㅋ")
+
+        engine._client = SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+        )
+        loop = asyncio.new_event_loop()
+        try:
+            reply = loop.run_until_complete(
+                engine.generate_reply(
+                    _sample_profile(),
+                    [],
+                    "영희",
+                    "너 민지 알아?",
+                    server_lore=["[철수] 민지는 예전 동창 관련 밈"],
+                )
+            )
+        finally:
+            loop.close()
+
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(reply, "아 그 이름 갑자기 왜 꺼내냐ㅋㅋ")
+
 
 if __name__ == "__main__":
     unittest.main()

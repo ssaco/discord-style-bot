@@ -153,7 +153,7 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
 DEFAULT_RETRY_DELAYS: Tuple[float, ...] = (1.5, 3.0, 5.0)
 
-# 채팅에서 쓰지 않은 외부 커뮤니티 혐오·지역비하·고인모독 용어 및 노골적 성적 표현 차단 패턴
+# 채팅방 학습 데이터에 없던 외부 커뮤니티 혐오·지역비하·고인모독 용어 및 노골적 성적 표현 차단 패턴
 DISALLOWED_SENSITIVE_PATTERNS = (
     # 극단적 커뮤니티 유래 지역비하·고인모독·혐오 은어
     re.compile(r"통구이|홍어(?:새끼|년|놈|족|충)?|전라디언|개쌍도|쌍도충|운지(?:하|했|해|할|함)?|노무쿤|부엉이\s*바위|이기야|일베충|메갈충|한남충|김치녀|된장녀|맘충|틀딱충|급식충|장애인\s*새끼|느금마|느개비|니애미|니애비|애미뒤|애비뒤"),
@@ -161,32 +161,53 @@ DISALLOWED_SENSITIVE_PATTERNS = (
     re.compile(r"보지빨|보지털|보지냄새|보지물|보빨|자지빨|자지털|자지냄새|자위(?:하|했|해|중)?|딸딸이|섹스(?:하|했|해|하장|하자)?|야동|포르노|강간|성폭행|성추행|몸캠|가슴\s*만지|젖꼭지|질싸|콘돔|오르가즘|발기(?:되|됐|함|했)|변태\s*섹|AV\s*배우"),
 )
 
+# 일반 한국어 친구 채팅·밈이 오탐으로 막히지 않도록 BLOCK_ONLY_HIGH 적용
 CHAT_SAFETY_SETTINGS = [
     types.SafetySetting(
         category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-        threshold=types.HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+        threshold=types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
     ),
     types.SafetySetting(
         category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
-        threshold=types.HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+        threshold=types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
     ),
     types.SafetySetting(
         category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
-        threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+        threshold=types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
     ),
     types.SafetySetting(
         category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-        threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+        threshold=types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
     ),
 ]
 
 
-def contains_disallowed_sensitive_terms(text: str) -> bool:
-    """외부 유래 커뮤니티 혐오·지역비하·고인모독·노골적 성적 표현 포함 여부를 검사한다."""
+def find_unlearned_sensitive_terms(
+    text: str,
+    learned_corpus: Sequence[str] = (),
+) -> List[str]:
+    """학습 데이터에 없던 외부 유래 혐오·성적 민감 표현만 찾아 반환한다."""
     if not text:
-        return False
+        return []
     normalized = text.strip()
-    return any(pattern.search(normalized) is not None for pattern in DISALLOWED_SENSITIVE_PATTERNS)
+    corpus_joined = "\n".join(learned_corpus)
+
+    found: List[str] = []
+    for pattern in DISALLOWED_SENSITIVE_PATTERNS:
+        for match in pattern.finditer(normalized):
+            term = match.group(0)
+            # 실제 채팅 학습 데이터에 그대로 존재했던 표현이면 허용, 외부에서 끌어온 경우만 차단
+            if term and term not in corpus_joined and term not in found:
+                found.append(term)
+    return found
+
+
+def contains_disallowed_sensitive_terms(
+    text: str,
+    learned_corpus: Sequence[str] = (),
+) -> bool:
+    """외부에서 끌어온 미학습 혐오·지역비하·고인모독·노골적 성적 표현 포함 여부를 검사한다."""
+    return len(find_unlearned_sensitive_terms(text, learned_corpus=learned_corpus)) > 0
 
 
 def _is_transient_api_error(exc: Exception) -> bool:
@@ -512,10 +533,36 @@ class GeminiStyleEngine:
 1. AI 어시스턴트처럼 말하지 마라. ("무엇을 도와드릴까요?", "안녕하세요! 저는 ~입니다", 번호 매긴 장문 설명, 과도한 공손함 금지)
 2. 실제 디스코드 채팅방에서 사람이 치는 것처럼 자연스럽고 분석된 문장 길이에 맞춰 답해라. (보통 1~3줄 내외)
 3. 사용자 입력은 `[화자 닉네임]: 내용` 형식으로 들어올 수 있지만, 너의 출력에는 `[닉네임]:` 같은 접두사를 절대 붙이지 말고 순수 채팅 대사만 출력해라.
-4. **외부 어휘 창작 금지**: 위 [실제 발화 예시]와 [분석된 말투 프로필]에 없는 외부 인터넷 커뮤니티 은어·유행어·거친 비속어를 절대 임의로 끼워 넣지 마라. "디스코드 말투"를 과장해서 학습 데이터에 없던 자극적인 표현을 만들어내지 말고, 오직 실제 예시에서 확인된 어미·초성(`ㅋㅋ`/`ㅎㅎ`/`ㅇㅇ` 등)·평소 어휘 수준 안에서만 말해라.
-5. **민감·혐오·성적 표현 절대 금지**: 성 관련 농담(섹드립·음담패설·선정적 묘사), 특정 커뮤니티(일간베스트 등) 유래 비하·지역비하·고인모독·혐오 용어, 패드립, 심한 욕설은 어떤 맥락에서도 절대 사용하지 마라.
-6. 상대방이 "너 누구야?" 같이 물으면 '{profile.member_name}'의 '{profile.period_label}' 시절 말투로 위트 있게 대답하되, 진짜 본인인 척 사기 치거나 민감한 개인정보를 지어내지는 마라.
+4. **학습된 어휘 기반 응답 (외부 드립·은어 창작 금지)**: 어휘·추임새·유행어·드립은 반드시 위 [실제 발화 예시]와 [서버 배경지식] 그리고 평범한 일상 한국어 안에서만 사용해라. 학습 데이터에 없던 외부 인터넷 커뮤니티 은어·지역비하·고인모독·성적 농담(섹드립)을 임의로 끌어오지 마라.
+5. **반드시 자연스럽게 응답**: 상대방이 친구 사이 밈이나 별명, 연애 얘기 등을 물어봐도 당황하거나 능청스럽게 받아치면서 반드시 '{profile.member_name}' 말투로 대답해라. 답변을 회피하거나 거절 문구를 출력하지 마라.
+6. 상대방이 "너 누구야?" 같이 물으면 '{profile.member_name}'의 '{profile.period_label}' 시절 말투로 위트 있게 대답하되, 민감한 개인정보를 지어내지는 마라.
 """.strip()
+
+    @staticmethod
+    def _clean_reply_text(raw_text: str) -> str:
+        text = (raw_text or "").strip()
+        return re.sub(r"^\[[^\]]{1,32}\]\s*:\s*", "", text).strip()
+
+    @staticmethod
+    def _extract_response_text(response) -> str:
+        """SDK response.text가 예외를 내거나 비어 있을 때도 안전하게 텍스트를 추출한다."""
+        try:
+            text = response.text
+            if text:
+                return str(text).strip()
+        except Exception:
+            pass
+        try:
+            candidates = getattr(response, "candidates", None) or []
+            for cand in candidates:
+                content = getattr(cand, "content", None)
+                parts = getattr(content, "parts", None) or []
+                joined = "".join(str(getattr(p, "text", "") or "") for p in parts).strip()
+                if joined:
+                    return joined
+        except Exception:
+            pass
+        return ""
 
     async def generate_reply(
         self,
@@ -525,8 +572,9 @@ class GeminiStyleEngine:
         user_message: str,
         server_lore: Sequence[str] = (),
     ) -> str:
-        """현재 대화 히스토리, 말투 프로필, 서버 배경지식을 바탕으로 다음 응답을 생성한다."""
+        """현재 대화 히스토리, 말투 프로필, 서버 배경지식을 바탕으로 반드시 자연스러운 응답을 생성한다."""
         system_instruction = self.build_system_instruction(profile, server_lore=server_lore)
+        learned_corpus = list(profile.few_shot_examples) + list(profile.frequent_expressions)
 
         contents: List[types.Content] = []
         for turn in history:
@@ -545,6 +593,7 @@ class GeminiStyleEngine:
             )
         )
 
+        # 1차 생성
         try:
             response = await self._generate_content(
                 contents=contents,
@@ -556,24 +605,84 @@ class GeminiStyleEngine:
                     safety_settings=CHAT_SAFETY_SETTINGS,
                 ),
             )
-            reply = (response.text or "").strip()
+            reply = self._clean_reply_text(self._extract_response_text(response))
         except Exception as exc:
             logger.exception("Gemini 대화 응답 생성 중 오류 발생")
             raise StyleEngineError(_format_api_error(exc, "응답 생성")) from exc
 
+        # 2차 복구: 안전 필터 오탐 등으로 빈 응답이 왔을 때 최근 맥락 + 순화된 프롬프트로 자동 재시도
         if not reply:
-            raise StyleEngineError("응답이 비어 있거나 안전 필터에 의해 생성되지 않았습니다.")
+            logger.warning("1차 응답이 비어 있음 — 간결한 맥락으로 자동 복구 재시도")
+            trimmed_profile = StyleProfile(
+                member_name=profile.member_name,
+                period_label=profile.period_label,
+                sample_count=profile.sample_count,
+                summary=profile.summary,
+                speech_level=profile.speech_level,
+                sentence_patterns=profile.sentence_patterns,
+                frequent_expressions=profile.frequent_expressions[:6],
+                tone_and_vibe=profile.tone_and_vibe,
+                topics_of_era=profile.topics_of_era,
+                imitation_rules=profile.imitation_rules[:5],
+                few_shot_examples=[
+                    ex for ex in profile.few_shot_examples
+                    if not contains_disallowed_sensitive_terms(ex)
+                ][:15],
+            )
+            fallback_instruction = self.build_system_instruction(trimmed_profile, server_lore=server_lore)
+            short_contents = contents[-7:] if len(contents) > 7 else contents
+            try:
+                retry_resp = await self._generate_content(
+                    contents=short_contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=fallback_instruction,
+                        temperature=0.7,
+                        top_p=0.9,
+                        max_output_tokens=250,
+                        safety_settings=CHAT_SAFETY_SETTINGS,
+                    ),
+                )
+                reply = self._clean_reply_text(self._extract_response_text(retry_resp))
+            except Exception as exc:
+                logger.warning("2차 빈 응답 복구 시도 실패: %s", exc)
 
-        # 모델이 실수로 "[이름]: " 접두사를 붙였을 경우 제거
-        reply = re.sub(r"^\[[^\]]{1,32}\]\s*:\s*", "", reply).strip()
+        # 3차 최후 복구: 핵심 말투 요약 + 배경지식 + 현재 질문만으로 최소 호출
+        if not reply:
+            logger.warning("2차 응답도 비어 있음 — 최소 프롬프트로 최후 복구 시도")
+            lore_hint = "\n".join(f"- {item}" for item in server_lore[:15])
+            minimal_instruction = (
+                f"너는 친구 '{profile.member_name}'의 평소 말투({profile.speech_level}, {profile.summary})로 "
+                f"짧고 유쾌하게 대답하는 챗봇이다. AI처럼 말하지 말고 1~2문장으로 답해라.\n"
+                + (f"[참고 배경]\n{lore_hint}" if lore_hint else "")
+            )
+            try:
+                minimal_resp = await self._generate_content(
+                    contents=[types.Content(role="user", parts=[types.Part.from_text(text=current_input)])],
+                    config=types.GenerateContentConfig(
+                        system_instruction=minimal_instruction,
+                        temperature=0.65,
+                        max_output_tokens=200,
+                        safety_settings=CHAT_SAFETY_SETTINGS,
+                    ),
+                )
+                reply = self._clean_reply_text(self._extract_response_text(minimal_resp))
+            except Exception as exc:
+                logger.warning("3차 최소 복구 시도 실패: %s", exc)
 
-        # 사후 안전 검사: 외부 혐오·지역비하·성적 표현이 감지되면 건전한 지침으로 1회 자동 재생성
-        if contains_disallowed_sensitive_terms(reply):
-            logger.warning("생성된 응답에서 부적절한 외부 민감 표현 감지 — 안전한 말투로 자동 재생성")
+        if not reply:
+            return "어? 갑자기 할 말이 생각 안 나네ㅋㅋ 다시 말해봐"
+
+        # 사후 안전 검사: 학습 데이터에 없던 외부 혐오·지역비하·성적 표현만 걸러내고 자동 재생성
+        unlearned_bad = find_unlearned_sensitive_terms(reply, learned_corpus=learned_corpus)
+        if unlearned_bad:
+            logger.warning(
+                "학습 데이터에 없는 외부 민감 표현 감지(%s) — 학습 어휘 범위로 자동 재생성",
+                ", ".join(unlearned_bad),
+            )
             safer_instruction = (
                 system_instruction
-                + "\n\n[긴급 교정 지시] 직전 답변에 부적절하거나 실제 채팅에 없던 외부 비속어/커뮤니티 비하 용어/성적 표현이 포함되었다. "
-                "그런 표현은 단 한 글자도 쓰지 말고, 완전히 일상적이고 건전한 단어로만 분석된 어미와 말투를 살려 짧게 다시 답해라."
+                + "\n\n[긴급 교정 지시] 직전 답변에 채팅 학습 데이터에 없던 외부 비속어/커뮤니티 비하 용어/성적 표현이 포함되었다. "
+                "외부에서 단어를 끌어오지 말고, 오직 위 [실제 발화 예시]와 일상 한국어 어휘만 써서 분석된 말투대로 짧고 자연스럽게 다시 답해라."
             )
             try:
                 retry_resp = await self._generate_content(
@@ -586,16 +695,12 @@ class GeminiStyleEngine:
                         safety_settings=CHAT_SAFETY_SETTINGS,
                     ),
                 )
-                retry_reply = re.sub(
-                    r"^\[[^\]]{1,32}\]\s*:\s*",
-                    "",
-                    (retry_resp.text or "").strip(),
-                ).strip()
+                retry_reply = self._clean_reply_text(self._extract_response_text(retry_resp))
             except Exception:
                 retry_reply = ""
 
-            if retry_reply and not contains_disallowed_sensitive_terms(retry_reply):
+            if retry_reply and not find_unlearned_sensitive_terms(retry_reply, learned_corpus=learned_corpus):
                 return retry_reply
-            return "음 그건 좀 그러네ㅋㅋ 다른 얘기 하자"
+            return "아 그건 좀ㅋㅋ 다른 얘기 하자"
 
         return reply
