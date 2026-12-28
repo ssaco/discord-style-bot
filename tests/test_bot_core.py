@@ -79,6 +79,29 @@ class TestPeriodParser(unittest.TestCase):
         self.assertTrue(r_now.is_open_ended)
         self.assertEqual(r_now.end_utc.astimezone(KST), self.now_kst)
 
+    def test_natural_korean_suffixes_and_year_ranges(self) -> None:
+        cases = [
+            "2020~2023전체",
+            "2020~2023 전체",
+            "2020년~2023년 전체",
+            "2020-2023",
+            "2020년에서 2023년까지",
+            "2020부터 2023까지",
+            "2020초~2023말",
+        ]
+        expected_start = datetime(2020, 1, 1, 0, 0, tzinfo=KST)
+        expected_end = datetime(2024, 1, 1, 0, 0, tzinfo=KST)
+        expected_key = parse_activity_period("2020 ~ 2023", now_kst=self.now_kst).cache_key
+        for raw in cases:
+            p = parse_activity_period(raw, now_kst=self.now_kst)
+            self.assertEqual(p.start_utc.astimezone(KST), expected_start, msg=raw)
+            self.assertEqual(p.end_utc.astimezone(KST), expected_end, msg=raw)
+            self.assertEqual(p.cache_key, expected_key, msg=raw)
+
+        single = parse_activity_period("2023전체", now_kst=self.now_kst)
+        self.assertEqual(single.start_utc.astimezone(KST), datetime(2023, 1, 1, 0, 0, tzinfo=KST))
+        self.assertEqual(single.end_utc.astimezone(KST), datetime(2024, 1, 1, 0, 0, tzinfo=KST))
+
     def test_recent_relative_stable_cache_key(self) -> None:
         p1 = parse_activity_period("최근 3개월", now_kst=self.now_kst)
         p2 = parse_activity_period("최근 3달", now_kst=self.now_kst + timedelta(hours=2))

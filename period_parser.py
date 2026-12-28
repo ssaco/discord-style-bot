@@ -83,9 +83,18 @@ def _subtract_months(dt: datetime, months: int) -> datetime:
     return dt.replace(year=year, month=month, day=day)
 
 
+TRAILING_SCOPE_RE = re.compile(r"\s*(?:전체\s*기간|전체기간|전체|전부|모두|동안|기간|까지)\s*$")
+
+
+def _strip_trailing_scope(text: str) -> str:
+    """날짜/기간 뒤에 붙은 '전체', '전부', '동안', '까지' 같은 수식어를 제거한다."""
+    stripped = TRAILING_SCOPE_RE.sub("", text).strip()
+    return stripped if stripped else text.strip()
+
+
 def _parse_single_token(token: str) -> Tuple[datetime, datetime, str]:
     """단일 시점/기간 토큰을 (start_kst, end_exclusive_kst, label)으로 파싱."""
-    text = token.strip()
+    text = _strip_trailing_scope(token.strip())
     if not text:
         raise PeriodParseError("기간 값이 비어 있습니다.")
 
@@ -105,6 +114,17 @@ def _parse_single_token(token: str) -> Tuple[datetime, datetime, str]:
             datetime(year + 1, 1, 1, tzinfo=KST),
             f"{year}년 하반기",
         )
+
+    # 1-2. 연도 + 초/중반/말 (예: 2020초, 2023년 말)
+    m = re.fullmatch(r"(\d{4})\s*년?\s*(초|초반|중반|말|후반)", text)
+    if m:
+        year = int(m.group(1))
+        part = m.group(2)
+        if part in {"초", "초반"}:
+            return datetime(year, 1, 1, tzinfo=KST), datetime(year, 5, 1, tzinfo=KST), f"{year}년 초"
+        if part == "중반":
+            return datetime(year, 5, 1, tzinfo=KST), datetime(year, 9, 1, tzinfo=KST), f"{year}년 중반"
+        return datetime(year, 9, 1, tzinfo=KST), datetime(year + 1, 1, 1, tzinfo=KST), f"{year}년 말"
 
     # 2. 연도 + 분기 (예: 2024 1분기, 2024년 3분기, 2024Q2, 2024-Q4)
     m = re.fullmatch(r"(\d{4})\s*(?:년\s*([1-4])\s*분기|[- ]?[Qq]([1-4])|\s+([1-4])\s*분기)", text)
@@ -188,6 +208,9 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
             is_open_ended=True,
         )
 
+    # '2020~2023전체', '2023년 전체', '2020~2023년까지' 등 끝의 수식어 정리
+    cleaned = _strip_trailing_scope(cleaned)
+
     # 최근 N일 / N주 / N개월 / N달 / N년
     m = re.fullmatch(r"최근\s*(\d+)\s*(일|주|주일|개월|달|년)", cleaned)
     if m:
@@ -222,7 +245,7 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
             is_open_ended=True,
         )
 
-    # 범위 구분자 (~ 또는 공백 포함 - 또는 "부터 ... 까지")
+    # 범위 구분자 (~, 공백 포함 -, 두 4자리 연도 사이 -, "부터/에서 ... 까지")
     range_parts: Optional[Tuple[str, str]] = None
     if "~" in cleaned:
         left, right = cleaned.split("~", 1)
@@ -231,9 +254,13 @@ def parse_activity_period(raw_input: str, now_kst: Optional[datetime] = None) ->
         left, right = cleaned.split(" - ", 1)
         range_parts = (left.strip(), right.strip())
     else:
-        m_kor = re.fullmatch(r"(.+?)\s*부터\s*(.+?)\s*까지?", cleaned)
-        if m_kor:
-            range_parts = (m_kor.group(1).strip(), m_kor.group(2).strip())
+        m_years = re.fullmatch(r"(\d{4}\s*년?)\s*-\s*(\d{4}\s*년?)", cleaned)
+        if m_years:
+            range_parts = (m_years.group(1).strip(), m_years.group(2).strip())
+        else:
+            m_kor = re.fullmatch(r"(.+?)\s*(?:부터|에서)\s*(.+?)(?:\s*까지)?", cleaned)
+            if m_kor:
+                range_parts = (m_kor.group(1).strip(), m_kor.group(2).strip())
 
     if range_parts is not None:
         left_raw, right_raw = range_parts
