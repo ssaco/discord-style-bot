@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import List, Sequence
+from typing import List, Sequence, Tuple
 
 from google import genai
 from google.genai import types
@@ -150,49 +151,110 @@ def _extract_json_block(text: str) -> dict:
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
+DEFAULT_RETRY_DELAYS: Tuple[float, ...] = (1.5, 3.0, 5.0)
+
+
+def _is_transient_api_error(exc: Exception) -> bool:
+    err = str(exc).lower()
+    return any(
+        token in err
+        for token in (
+            "503",
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "500",
+            "internal",
+            "deadline_exceeded",
+            "temporarily",
+        )
+    )
+
+
+def _format_api_error(exc: Exception, action_label: str) -> str:
+    err = str(exc).lower()
+    if any(t in err for t in ("503", "unavailable", "high demand", "overloaded")):
+        return (
+            f"⏳ {action_label} 중 Google Gemini 서버에 일시적으로 요청이 몰려 있어요(503). "
+            "자동 재시도 후에도 혼잡이 계속되어 10~30초 뒤 다시 시도해 주세요!"
+        )
+    if any(t in err for t in ("429", "resource_exhausted", "quota")):
+        return (
+            f"⏳ {action_label} 중 Gemini API 호출 한도에 일시적으로 도달했어요(429). "
+            "잠시(30초~1분) 뒤 다시 시도해 주세요!"
+        )
+    return f"{action_label} 중 Gemini API 오류가 발생했습니다: {exc}"
 
 
 class GeminiStyleEngine:
     """Gemini 기반 말투 분석 및 채팅 생성기."""
 
-    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+        retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
+    ) -> None:
         self._client = genai.Client(api_key=api_key)
         self._model = model
+        self._retry_delays = tuple(retry_delays)
 
     @property
     def model(self) -> str:
         return self._model
 
     async def _generate_content(self, *, contents, config: types.GenerateContentConfig):
-        """설정된 모델로 호출하고, 모델 종료(404 NOT_FOUND) 시 최신 권장 모델로 자동 전환한다."""
-        try:
-            return await self._client.aio.models.generate_content(
-                model=self._model,
-                contents=contents,
-                config=config,
-            )
-        except Exception as exc:
-            err_str = str(exc)
-            is_model_not_found = (
-                "404" in err_str
-                or "NOT_FOUND" in err_str
-                or "no longer available" in err_str.lower()
-            )
-            if is_model_not_found:
-                for fallback in FALLBACK_GEMINI_MODELS:
-                    if fallback != self._model:
-                        logger.warning(
-                            "Gemini 모델 '%s'을(를) 사용할 수 없어 '%s'로 자동 전환합니다.",
-                            self._model,
-                            fallback,
-                        )
-                        self._model = fallback
-                        return await self._client.aio.models.generate_content(
-                            model=self._model,
-                            contents=contents,
-                            config=config,
-                        )
-            raise
+        """설정된 모델로 호출하고, 404 시 모델 자동 전환 및 503 등 일시적 오류 시 자동 재시도한다."""
+        max_attempts = len(self._retry_delays) + 1
+        last_exc: Exception | None = None
+
+        for attempt in range(max_attempts):
+            try:
+                return await self._client.aio.models.generate_content(
+                    model=self._model,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc)
+                is_model_not_found = (
+                    "404" in err_str
+                    or "NOT_FOUND" in err_str
+                    or "no longer available" in err_str.lower()
+                )
+                if is_model_not_found:
+                    switched = False
+                    for fallback in FALLBACK_GEMINI_MODELS:
+                        if fallback != self._model:
+                            logger.warning(
+                                "Gemini 모델 '%s'을(를) 사용할 수 없어 '%s'로 자동 전환합니다.",
+                                self._model,
+                                fallback,
+                            )
+                            self._model = fallback
+                            switched = True
+                            break
+                    if switched:
+                        continue
+
+                if _is_transient_api_error(exc) and attempt < len(self._retry_delays):
+                    delay = self._retry_delays[attempt]
+                    logger.warning(
+                        "Gemini 일시적 오류 감지 (시도 %d/%d) — %.1f초 후 재시도: %s",
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                        exc,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+
+                raise
+
+        assert last_exc is not None
+        raise last_exc
 
     async def extract_messages_from_screenshot(
         self,
@@ -246,7 +308,7 @@ class GeminiStyleEngine:
             raise
         except Exception as exc:
             logger.exception("채팅 캡처 이미지 분석 중 오류 발생")
-            raise StyleEngineError(f"캡처 이미지 분석 중 Gemini API 오류가 발생했습니다: {exc}") from exc
+            raise StyleEngineError(_format_api_error(exc, "캡처 이미지 분석")) from exc
 
         try:
             data = _extract_json_block(raw_text)
@@ -323,7 +385,7 @@ class GeminiStyleEngine:
             raise
         except Exception as exc:
             logger.exception("Gemini 말투 분석 중 오류 발생")
-            raise StyleEngineError(f"말투 분석 중 Gemini API 오류가 발생했습니다: {exc}") from exc
+            raise StyleEngineError(_format_api_error(exc, "말투 분석")) from exc
 
         few_shot_examples = _select_representative_examples(messages, max_examples=45)
 
@@ -443,7 +505,7 @@ class GeminiStyleEngine:
             reply = (response.text or "").strip()
         except Exception as exc:
             logger.exception("Gemini 대화 응답 생성 중 오류 발생")
-            raise StyleEngineError(f"응답 생성 중 Gemini API 오류가 발생했습니다: {exc}") from exc
+            raise StyleEngineError(_format_api_error(exc, "응답 생성")) from exc
 
         if not reply:
             raise StyleEngineError("응답이 비어 있거나 안전 필터에 의해 생성되지 않았습니다.")

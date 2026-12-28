@@ -348,6 +348,36 @@ class TestSessionAndStyleHelpers(unittest.TestCase):
         self.assertEqual(calls, ["gemini-2.5-flash", "gemini-3.5-flash-lite"])
         self.assertEqual(engine.model, "gemini-3.5-flash-lite")
 
+    def test_transient_503_auto_retry_succeeds(self) -> None:
+        import asyncio
+
+        engine = GeminiStyleEngine(
+            api_key="dummy-key-for-unit-test",
+            model="gemini-3.5-flash-lite",
+            retry_delays=(0.0, 0.0, 0.0),
+        )
+        attempts = {"count": 0}
+
+        async def fake_generate_content(*, model, contents, config):
+            attempts["count"] += 1
+            if attempts["count"] < 3:
+                raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+            return SimpleNamespace(text="재시도 성공ㅋㅋ")
+
+        engine._client = SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+        )
+        loop = asyncio.new_event_loop()
+        try:
+            reply = loop.run_until_complete(
+                engine.generate_reply(_sample_profile(), [], "영희", "테스트")
+            )
+        finally:
+            loop.close()
+
+        self.assertEqual(reply, "재시도 성공ㅋㅋ")
+        self.assertEqual(attempts["count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
