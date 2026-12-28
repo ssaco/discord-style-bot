@@ -1,0 +1,73 @@
+"""봇 설정 및 환경변수 로드 모듈."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+from dotenv import load_dotenv
+
+
+def _parse_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        return max(minimum, value)
+    except ValueError:
+        return default
+
+
+def _parse_optional_int(name: str) -> Optional[int]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class BotConfig:
+    discord_token: str
+    gemini_api_key: str
+    gemini_model: str = "gemini-2.5-flash"
+    guild_id: Optional[int] = None
+    max_collected_messages: int = 180
+    max_scan_per_channel: int = 2000
+    max_chat_history: int = 24
+
+
+def load_config() -> BotConfig:
+    """`.env` 파일과 시스템 환경변수에서 설정을 불러온다."""
+    load_dotenv()
+
+    discord_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+
+    missing = []
+    if not discord_token or discord_token.startswith("여기에_"):
+        missing.append("DISCORD_BOT_TOKEN")
+    if not gemini_api_key or gemini_api_key.startswith("여기에_"):
+        missing.append("GEMINI_API_KEY")
+
+    if missing:
+        raise ValueError(
+            "필수 환경변수가 설정되지 않았습니다: "
+            + ", ".join(missing)
+            + "\n`.env.example`을 `.env`로 복사한 뒤 실제 키를 입력해 주세요."
+        )
+
+    return BotConfig(
+        discord_token=discord_token,
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        guild_id=_parse_optional_int("GUILD_ID"),
+        max_collected_messages=_parse_int("MAX_COLLECTED_MESSAGES", 180, minimum=10),
+        max_scan_per_channel=_parse_int("MAX_SCAN_PER_CHANNEL", 2000, minimum=100),
+        max_chat_history=_parse_int("MAX_CHAT_HISTORY", 24, minimum=4),
+    )
